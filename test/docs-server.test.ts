@@ -116,13 +116,15 @@ async function fixture(t: TestContext) {
       code_challenge_method: 'S256', code_challenge: challenge, scope: 'docs:read', state: `client-state-${user}`, resource: RESOURCE });
     const consent = await request(`/authorize?${params}`);
     assert.equal(consent.status, 200);
+    assert.equal(consent.headers.get('referrer-policy'), 'same-origin', '真实HTML表单必须保留同源Origin；no-referrer会产生Origin:null');
     const html = await consent.text();
     const cookie = consent.headers.get('set-cookie')!.split(';')[0]!;
     const id = html.match(/name="request_id" value="([^"]+)"/)![1]!;
     const csrf = html.match(/name="csrf_token" value="([^"]+)"/)![1]!;
     const approved = await request('/consent', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: PUBLIC_ORIGIN, cookie },
       body: new URLSearchParams({ request_id: id, csrf_token: csrf, decision: 'approve' }) });
-    assert.equal(approved.status, 302);
+    assert.equal(approved.status, 200);
+    assert.equal(approved.headers.get('referrer-policy'), 'no-referrer', '外部Lark重定向仍不得泄露授权URL');
     const upstream = new URL(approved.headers.get('location')!);
     const callback = await request(`/lark/callback?${new URLSearchParams({ state: upstream.searchParams.get('state')!, code: user })}`, { headers: { cookie, ...(callbackOrigin ? { Origin: callbackOrigin } : {}) } });
     assert.equal(callback.status, 302);
@@ -304,7 +306,7 @@ test('OAuth授权页允许跨站或opaque Origin导航，但不开放跨站读�
     const unsafe = await f.request('/consent', { method: 'POST', headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' }, body });
     assert.equal(unsafe.status, 403); assert.equal(unsafe.headers.get('location'), null);
     const safe = await f.request('/consent', { method: 'POST', headers: { Origin: PUBLIC_ORIGIN, Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' }, body });
-    assert.equal(safe.status, 302);
+    assert.equal(safe.status, 200);
   }
 });
 

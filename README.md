@@ -1,6 +1,8 @@
 # simple's codex · Lark ↔ Codex
 
-通过 Lark 私聊或群聊驱动本机 Codex 执行任务，使用 Lark 官方 Node SDK 的 WebSocket 长连接、Codex 官方 TypeScript SDK 和 AWS Secrets Manager。不需要公网服务器或 HTTP 回调。
+通过 Lark 私聊或群聊驱动 Codex 执行任务，使用 Lark 官方 Node SDK 的 WebSocket 长连接、Codex 官方 TypeScript SDK 和 AWS Secrets Manager。机器人消息事件不需要公网 HTTP 回调；文档 MCP 的 HTTPS/OAuth 入口独立部署。
+
+另提供独立运行的[团队文档只读 MCP 服务](./docs/team-docs-mcp.md)：各 AI 客户端通过成员自己的 Lark OAuth 读取其有权访问的文档，入口为 `https://mcp.yoroll.io/lark/mcp`，不共享个人 Token，也不覆盖原管理 MCP。
 
 AWS 当前部署在 `us-west-2` 的 `i-07f85f6a8ece79bd9`（Amazon Linux 2023 / `m7i.xlarge`），服务、Lark 长连接和机器端 Codex 执行已验证；当前实例已启用任务联网。登录、CLI 与服务管理见 [部署说明](./deploy/README.md)。
 仓库执行与安全维护约定见 [AGENTS.md](./AGENTS.md)。

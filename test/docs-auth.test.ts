@@ -76,6 +76,7 @@ async function fixture(t: TestContext, bootstrap = false) {
     assert.match(response.headers.get('set-cookie')!, /HttpOnly/);
     assert.match(response.headers.get('set-cookie')!, /Secure/);
     assert.match(response.headers.get('set-cookie')!, /SameSite=Lax/);
+    assert.equal(response.headers.get('referrer-policy'), 'same-origin');
     const id = html.match(/name="request_id" value="([^"]+)"/)![1]!;
     const csrf = html.match(/name="csrf_token" value="([^"]+)"/)![1]!;
     return { id, csrf, cookie, html, verifier };
@@ -83,7 +84,7 @@ async function fixture(t: TestContext, bootstrap = false) {
   async function upstream(client: OAuthClientInformationFull, user = 'alice', verifier = 'a'.repeat(43)) {
     const pending = await consent(client, verifier);
     const response = await request('/consent', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: config.publicUrl.origin, Cookie: pending.cookie }, body: new URLSearchParams({ request_id: pending.id, csrf_token: pending.csrf, decision: 'approve' }) });
-    assert.equal(response.status, 302);
+    assert.equal(response.status, 200);
     const upstream = new URL(response.headers.get('location')!);
     const state = upstream.searchParams.get('state')!;
     const callback = await request(`/lark/callback?${new URLSearchParams({ state, code: user })}`, { headers: { Cookie: pending.cookie } });
@@ -118,7 +119,7 @@ test('授权必须明确同意，转义客户端名，CSRF与浏览器cookie验�
   const badCsrf = await f.request('/consent', { method: 'POST', headers: { Origin: f.config.publicUrl.origin, Cookie: pending.cookie, 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ request_id: pending.id, csrf_token: 'forged', decision: 'approve' }) });
   assert.equal(badCsrf.status, 400);
   const good = await f.request('/consent', { method: 'POST', headers: { Origin: f.config.publicUrl.origin, Cookie: pending.cookie, 'Content-Type': 'application/x-www-form-urlencoded' }, body });
-  assert.equal(good.status, 302);
+  assert.equal(good.status, 200);
   const replay = await f.request('/consent', { method: 'POST', headers: { Origin: f.config.publicUrl.origin, Cookie: pending.cookie, 'Content-Type': 'application/x-www-form-urlencoded' }, body });
   assert.equal(replay.status, 400);
 });
@@ -218,6 +219,7 @@ test('OAuth客户端和用户grant可加密持久化后恢复，不向客户端�
 test('合法state没有原浏览器cookie不能触发回调换票，拒绝授权不会跳转上游', async t => {
   const f = await fixture(t); const client = await f.register(); const pending = await f.consent(client);
   const approved = await f.request('/consent', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: f.config.publicUrl.origin, Cookie: pending.cookie }, body: new URLSearchParams({ request_id: pending.id, csrf_token: pending.csrf, decision: 'approve' }) });
+  assert.equal(approved.status, 200);
   const state = new URL(approved.headers.get('location')!).searchParams.get('state')!;
   const callbackPath = `/lark/callback?${new URLSearchParams({ state, code: 'alice' })}`;
   assert.equal((await f.request(callbackPath)).status, 400);
@@ -225,6 +227,7 @@ test('合法state没有原浏览器cookie不能触发回调换票，拒绝授权
   assert.equal((await f.request(callbackPath, { headers: { Cookie: pending.cookie } })).status, 302);
   const denied = await f.consent(client);
   const denyResponse = await f.request('/consent', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: f.config.publicUrl.origin, Cookie: denied.cookie }, body: new URLSearchParams({ request_id: denied.id, csrf_token: denied.csrf, decision: 'deny' }) });
+  assert.equal(denyResponse.status, 200);
   assert.equal(new URL(denyResponse.headers.get('location')!).searchParams.get('error'), 'access_denied');
   assert.equal(f.lark.exchangeCalls, 1);
 });
@@ -296,6 +299,7 @@ test('上游拒绝和换票验证失败安全返回客户端，只有匹配浏�
   async function begin() {
     const pending = await f.consent(client);
     const response = await f.request('/consent', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: f.config.publicUrl.origin, Cookie: pending.cookie }, body: new URLSearchParams({ request_id: pending.id, csrf_token: pending.csrf, decision: 'approve' }) });
+    assert.equal(response.status, 200);
     return { ...pending, state: new URL(response.headers.get('location')!).searchParams.get('state')! };
   }
   async function assertDenied(response: Response) {
@@ -325,4 +329,30 @@ test('上游拒绝和换票验证失败安全返回客户端，只有匹配浏�
   f.lark.identity = async () => { throw new Error('raw-upstream-secret'); };
   const failedIdentity = await begin();
   await assertDenied(await f.request(`/lark/callback?${new URLSearchParams({ state: failedIdentity.state, code: 'alice' })}`, { headers: { Cookie: failedIdentity.cookie } }));
+});
+
+test('同意POST先返回安全过渡文档，再meta刷新到固定目的地，不放宽CSP或接受伪origin', async t => {
+  const f = await fixture(t);
+  const client = await f.provider.clientsStore.registerClient!({ redirect_uris: ['http://127.0.0.1:45678/callback?label=%22%3Ctag%3E&a=b'], token_endpoint_auth_method: 'none' });
+  const unescape = (value: string) => value.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  for (const decision of ['approve', 'deny']) {
+    const pending = await f.consent(client);
+    const body = new URLSearchParams({ request_id: pending.id, csrf_token: pending.csrf, decision, target: 'https://attacker.example/', return_url: 'https://attacker.example/' });
+    const forged = await f.request('/consent', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: 'https://attacker.example', Cookie: pending.cookie }, body });
+    assert.equal(forged.status, 400); assert.equal(forged.headers.get('location'), null);
+    const response = await f.request('/consent', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: f.config.publicUrl.origin, Cookie: pending.cookie }, body });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(response.headers.get('content-security-policy'), "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+    const target = response.headers.get('location')!;
+    assert.equal(new URL(target).origin, decision === 'approve' ? 'https://lark.example' : 'http://127.0.0.1:45678');
+    const html = await response.text();
+    assert.match(html, /&amp;/);
+    const meta = html.match(/<meta http-equiv="refresh" content="([^"]+)">/)![1]!;
+    const link = html.match(/<a href="([^"]+)"/)![1]!;
+    assert.equal(unescape(meta), `0;url=${target}`);
+    assert.equal(unescape(link), target);
+    assert.doesNotMatch(html, /attacker\.example|<tag>|<script|access_token|refresh_token|lark-access|lark-refresh|csrf_token/);
+    assert.equal(f.lark.exchangeCalls, 0);
+  }
 });

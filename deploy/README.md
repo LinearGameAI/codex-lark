@@ -9,7 +9,7 @@
 - `codex-lark` systemd 服务已 enabled / active，部署核验时重启计数为 0；AWS Secret、机器人验证成功，Lark WebSocket 已连接。机器端 Codex 执行已通过验证；如需登录或切换账号，按下述授权步骤操作。
 - 这是已有业务机器，原 `yoroll-lark-review` 的两个 Docker 容器仍健康运行；本次未替换、停止原业务，未给 `codex` 用户授予 Docker 组权限。
 
-部署来自本地已测试的源码快照，包含尚未提交的每日清理改动；**未推送 GitHub，也不表示已合并**。远端任务基线仓库中有本地 deployment 快照提交，用于创建任务 worktree，不应误认为远端 GitHub 已包含这些修改。
+服务采用已测试并校验完整性的源码快照发布。当前实现已提交并推送至 [LinearGameAI/codex-lark](https://github.com/LinearGameAI/codex-lark)，仓库从原个人账号迁入组织；线上实际版本以发布目录为准，不会因 GitHub main 更新就自动覆盖任务目录。远端任务基线仓库保留 deployment 快照提交和原有任务分支，不能对其强制重置或覆盖。
 
 实例、磁盘和公网 IPv4 按 AWS 价格计费。本服务使用出站 Lark 长连接和 Session Manager，不需要为机器人新增公网 HTTP 回调、域名或负载均衡器。
 

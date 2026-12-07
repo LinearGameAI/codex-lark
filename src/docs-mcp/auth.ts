@@ -176,6 +176,10 @@ export class DocsOAuthProvider implements OAuthServerProvider {
       cookieHash: hash(cookie), csrfHash: hash(csrf), cookieName };
     this.store.set('consent', id, request, Date.now() + 10 * MINUTE);
     this.headers(res);
+    // A no-referrer document makes normal HTML form POSTs send Origin: null.
+    // Keep same-origin Origin for CSRF checks; cross-origin referrers are still
+    // suppressed. Token/callback/error responses keep no-referrer above.
+    res.set('Referrer-Policy', 'same-origin');
     res.cookie(cookieName, cookie, { ...this.cookieOptions, maxAge: 10 * MINUTE });
     res.type('html').send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>团队文档只读授权</title><h1>允许此客户端读取文档？</h1><p>客户端：<strong>${escaped(registered.client_name || registered.client_id)}</strong></p><p>客户端 ID：${escaped(registered.client_id)}</p><p>完成后返回：${escaped(params.redirectUri)}</p><p>权限：docs:read（只读）。使用你本人的飞书身份和文档访问权限，不会使用其他成员的身份。</p><form method="post" action="/consent"><input type="hidden" name="request_id" value="${id}"><input type="hidden" name="csrf_token" value="${csrf}"><button name="decision" value="approve">同意并登录飞书</button> <button name="decision" value="deny">拒绝</button></form></html>`);
   }
@@ -201,6 +205,16 @@ export class DocsOAuthProvider implements OAuthServerProvider {
     res.status(400).json(error instanceof OAuthError ? error.toResponseObject() : { error: 'access_denied', error_description: 'Document authorization failed' });
   }
 
+  private consentComplete(res: Response, target: string) {
+    const destination = new URL(target);
+    if (!['https:', 'http:'].includes(destination.protocol) || destination.username || destination.password || destination.hash) throw new InvalidRequestError('Invalid authorization destination');
+    this.headers(res);
+    // Commit a new document before GET navigation: form-action 'self' also applies to
+    // cross-origin redirects following a form POST in Chrome. Do not relax that CSP.
+    const href = escaped(destination.href);
+    res.status(200).location(destination.href).type('html').send(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${href}"><title>授权选择已提交</title></head><body><h1>授权选择已提交</h1><p>正在继续授权流程。如果没有自动跳转，请<a href="${href}" rel="noreferrer">点击继续</a>。</p></body></html>`);
+  }
+
   async handleConsent(req: Request, res: Response): Promise<void> {
     try {
       if (req.method !== 'POST' || req.get('origin') !== this.config.publicUrl.origin || !req.is('application/x-www-form-urlencoded')) throw new AccessDeniedError('Consent must be submitted from this service');
@@ -216,11 +230,11 @@ export class DocsOAuthProvider implements OAuthServerProvider {
       this.headers(res);
       if (req.body.decision === 'deny') {
         res.clearCookie(pending.cookieName, this.cookieOptions);
-        res.redirect(302, this.clientRedirect(pending, { error: 'access_denied' })); return;
+        this.consentComplete(res, this.clientRedirect(pending, { error: 'access_denied' })); return;
       }
       const state = opaque(); const verifier = opaque();
       this.store.set('lark-flow', state, { ...pending, verifier } satisfies LarkFlow, Date.now() + 10 * MINUTE);
-      res.redirect(302, this.lark.authorizationUrl(state, hash(verifier)));
+      this.consentComplete(res, this.lark.authorizationUrl(state, hash(verifier)));
     } catch (error) { this.browserError(res, error); }
   }
 

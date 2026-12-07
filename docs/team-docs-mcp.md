@@ -2,7 +2,9 @@
 
 ## 状态与边界
 
-本页描述本次部署方案和配置步骤，**尚不表示公网服务已上线，也不表示真实用户 OAuth 与读取全链路已验证通过**。管理员仍需完成 Lark 权限、发布和 OAuth 回调配置，再按下文验证。
+服务已部署到 `https://mcp.yoroll.io/lark/mcp`，并完成真实用户 OAuth、Wiki → docx 读取验证，以及真实 Chrome 的同意/拒绝与跨源回调回归。验证只读取有限片段，未修改文档；临时验证客户端的 MCP 授权已撤销。团队成员仍需在自己的 AI 客户端分别接入、登录，应用可用范围也必须包含这些成员。
+
+源码仓库现为 [LinearGameAI/codex-lark](https://github.com/LinearGameAI/codex-lark)，迁移保留历史及原公开可见性；原个人仓库链接由 GitHub 重定向。
 
 源码仍由本仓库维护，但文档服务是独立进程，不是 Lark 机器人内的共享管理员工具：
 
@@ -31,6 +33,8 @@ https://mcp.yoroll.io/lark/mcp
 - 没有访问权限时先由文档所有者授予**该成员**权限；服务不会以管理员身份绕过访问控制。
 
 客户端兼容 DCR（动态客户端注册）与受许可 origin 的 CIMD（客户端元数据文档）。常见公网客户端 origin 默认包含 Claude、ChatGPT、Cursor、VS Code Web；原生客户端支持字面 loopback 主机和动态回调端口，仍严格绑定本次实际回调、客户端、PKCE 和资源。不要为此放开任意公网 redirect 或 CIMD 地址。
+
+不要把单个人的 MCP 登录配置到多人共用的机器人运行账号中。团队成员应在自己的 AI 客户端分别授权；若要让群机器人代表不同成员调用，必须先实现按发送者隔离的凭据路由，不能共用一个人的身份。
 
 ## 管理员：配置现有 Lark App
 
@@ -115,7 +119,7 @@ https://mcp.yoroll.io/.well-known/oauth-protected-resource/lark/mcp
 
 ## 启动与验证
 
-以下是待执行/确认步骤，不是已完成的公网或真实 OAuth 验证记录：
+以下为部署及复验步骤；公网与一个实际用户的读取链路已完成验证，其他成员和 AI 客户端按各自账号验收：
 
 1. 检查构建与安全测试通过；准备 root 只读发布目录、独立用户、权限正确的配置/key 文件，以及 Secret 最小读取权限。
 2. 把服务模板安装为 `/etc/systemd/system/codex-lark-docs.service`，执行：
@@ -137,8 +141,14 @@ https://mcp.yoroll.io/.well-known/oauth-protected-resource/lark/mcp
 
 4. 验证两个 discovery 地址正常；不带 Token 向 `/lark/mcp` 发请求应为 401。核对旧 `/mcp` 的行为与改动前一致，旧 `yoroll-admin-mcp` 仍运行；新端口只监听 loopback。
 5. 管理员完成权限发布和 callback 配置后，先由指定 bootstrap 管理员通过真实 MCP 客户端授权固定租户，再由另一成员/另一客户端单独授权；读取本人有权的 docx 与 Wiki→docx，确认无权文档被拒绝、不同身份不串数据。
-6. 验证错误 PKCE、重复 state/授权码、过期/吊销 Token、跨客户端换票/撤销拒绝、浏览器 CORS 及原生 loopback 回调。原生回调支持以实际客户端验证结果为准；Bearer Token 本身是凭据，不应复制给其他客户端。
+6. 自动化回归覆盖错误 PKCE、重复 state/授权码、过期/吊销 Token、跨客户端换票/撤销拒绝、浏览器 CORS 及原生 loopback 动态端口。真实 Chrome 验证覆盖同意、拒绝、跨源提供方与客户端回调，并包含安全头反向对照；客户端仍须独立授权，不能复制其他客户端的 Bearer Token。
 
 客户端断开连接不等于撤销授权；可使用支持的 OAuth 撤销流程。撤销某个 grant 的 refresh token 会使该 grant 的访问和刷新权限失效，不会撤销其他成员或其他独立授权；再次使用需重新 OAuth。
 
 运维可使用 `sudo journalctl -u codex-lark-docs -n 50 --no-pager` 查看不含 Token/正文的服务状态。升级只切换新服务的只读发布版本，不删除私有状态，不重启原机器人或旧管理 MCP。
+
+### 浏览器回归
+
+`npm test` 默认跳过浏览器专项；开发环境安装依赖并准备 Chrome 后，运行 `npm run test:browser`。可通过 `DOCS_CHROME_EXECUTABLE` 指定 Chrome 路径；测试只使用临时本机 HTTPS 服务与 FakeLark，不读取个人浏览器配置或访问真实 Lark。
+
+同意页必须保留同源表单的 Origin，因此单独使用 `Referrer-Policy: same-origin`，其他敏感响应继续使用 `no-referrer`。同意提交先返回 200 完成文档再导航，以避免 Chrome 的 `form-action 'self'` 阻止合法跨源跳转；验证不能只看 HTTP 302 或人工设置 Origin 的接口测试。

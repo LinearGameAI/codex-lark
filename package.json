@@ -10,6 +10,7 @@
     "login:device": "codex login --device-auth",
     "login:status": "codex login status",
     "test": "node --test test/*.test.ts",
+    "test:browser": "DOCS_BROWSER_TEST=1 node --test test/docs-browser.test.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
     "build": "tsc"
   },
@@ -36,6 +37,7 @@
   "devDependencies": {
     "@types/express": "5.0.6",
     "@types/node": "^26.6.6",
+    "playwright-core": "1.65.2",
     "typescript": "^7.0.2"
   },
   "type": "module",

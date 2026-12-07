@@ -9,3 +9,9 @@
 - 回收整个 worktree 必须确认工作区干净、无应保留文件且其 HEAD 已被主工作目录 HEAD 包含；只用不带 `--force` 的 `git worktree remove`，保留分支、任务历史和结果。已回收任务拒绝续聊并提示 `/task` 新建。
 - 清理与调度必须互斥保护，检查失败时跳过而非扩大删除范围。日志仅报告清理数、跳过、失败，不记录内容。保持文档、配置示例与真实行为一致，不得将仓库修改描述为线上已部署。
 - 修改清理逻辑必须运行真实临时 Git 仓库的安全测试（保护活跃/共享目录、未提交/未合并代码、tracked/unknown ignored 文件、符号链接、嵌套仓库），并通过 `npm test`、`npm run typecheck`、`npm run build`。
+
+## 文档 MCP 与 OAuth 维护
+
+- 文档访问必须绑定调用用户、客户端和资源，只调用固定平台的只读 API；无权限时不得回退为应用身份或其他人的 Token。文档服务须独立系统账号、私有加密数据库和本机 key 文件，不把成员 Token 或解密 key 配入多人共用的 Codex 账号或实例角色可读 Secret。
+- OAuth 同意 HTML 使用 `Referrer-Policy: same-origin`；`no-referrer` 会使真实表单 POST 的 Origin 变成 `null`。其他 Token、回调及错误响应仍应禁止外发 referrer，不得为了授权兼容而放开文档数据或同意 POST 的 Origin/cookie/CSRF 检查。
+- Chrome 会将 `form-action 'self'` 应用于表单后的跨源 HTTP 重定向；同意 POST 应先返回受控完成文档，再以安全 GET 导航继续，不扩大 CSP 到任意地址。修改授权页、响应安全头或跳转流程时必须运行 `npm run test:browser`，覆盖真实浏览器的跨源同意/拒绝、上游回调及反向安全用例，不能只依赖手工伪造 Origin 的 HTTP 测试。
