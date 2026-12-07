@@ -4,6 +4,7 @@
   "description": "Lark chat bridge for local Codex with ChatGPT login",
   "scripts": {
     "start": "node src/index.ts",
+    "docs:start": "node src/docs-mcp/index.ts",
     "doctor": "node src/doctor.ts",
     "login": "codex login",
     "login:device": "codex login --device-auth",
@@ -26,10 +27,14 @@
   "dependencies": {
     "@aws-sdk/client-secrets-manager": "^3.1170.0",
     "@larksuiteoapi/node-sdk": "^1.76.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@openai/codex-sdk": "^0.170.0",
-    "dotenv": "^18.0.10"
+    "dotenv": "^18.0.10",
+    "express": "5.3.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
+    "@types/express": "5.0.6",
     "@types/node": "^26.6.6",
     "typescript": "^7.0.2"
   },

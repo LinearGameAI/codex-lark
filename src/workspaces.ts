@@ -30,6 +30,7 @@ export class GitWorkspaces implements TaskWorkspaces {
   }
 
   private async prepareOne(task: TaskRecord) {
+    if (task.workspaceCleanedAt !== undefined) throw new Error('TaskWorkspaceCleaned');
     if (task.workspace) {
       // 已有任务的文件丢失时直接失败，不能静默新建并丢弃旧修改。
       const actual = await realpath(task.workspace);

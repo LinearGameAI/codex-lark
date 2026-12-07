@@ -8,6 +8,7 @@ import { Bridge } from './bridge.ts';
 import { createRunner } from './runner.ts';
 import { createLark, checkBot } from './lark.ts';
 import { errorSummary } from './errors.ts';
+import { startDailyCleanup } from './maintenance.ts';
 
 async function main() {
   const config = await readConfig();
@@ -17,9 +18,11 @@ async function main() {
   let bridge: Bridge | undefined;
   let ws: ReturnType<typeof createLark>['ws'] | undefined;
   let stopping = false;
+  let stopCleanup: (() => void) | undefined;
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    stopCleanup?.();
     ws?.close({ force: true });
     await bridge?.shutdown();
     await lock.close();
@@ -44,6 +47,10 @@ async function main() {
     if (stopping) return;
     await ws.start({ eventDispatcher: dispatcher });
     await bridge.start();
+    if (!stopping && config.cleanupEnabled) {
+      stopCleanup = startDailyCleanup(() => bridge!.cleanup());
+      console.log(`每日清理已启用：北京时间 00:00，闲置保留 ${config.cleanupRetentionDays} 天。`);
+    }
     console.log(`Lark 连接状态：${ws.getConnectionStatus().state}；工作目录：${config.workspace}；授权用户数：${config.allowed.size}`);
     if (!config.allowed.size) console.log('请私聊机器人发送 /whoami，再配置 ALLOWED_OPEN_IDS 并重启。');
   } catch (error) {

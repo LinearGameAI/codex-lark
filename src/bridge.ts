@@ -6,6 +6,7 @@ import type { State } from './state.ts';
 import { renderProgress, renderFinal, type TaskProgress, type TaskCard, type TaskCardFactory } from './progress.ts';
 import { GitWorkspaces, type TaskWorkspaces } from './workspaces.ts';
 import { phaseLabels, type TaskRecord } from './tasks.ts';
+import { cleanupTasks } from './cleanup.ts';
 
 export type MessageEvent = {
   sender: { sender_type?: string; sender_id?: { open_id?: string } };
@@ -28,6 +29,9 @@ export class Bridge {
   private ready = new Set<string>();
   private cards = new Map<string, Promise<TaskCard | undefined>>();
   private closing = false;
+  private cleaning = false;
+  private maintenance = Promise.resolve();
+  private admissions = new Set<Promise<void>>();
   private startup: Promise<void> | undefined;
   private config: Config;
   private state: State;
@@ -44,6 +48,32 @@ export class Bridge {
   }
 
   start() { this.startup ??= this.restore(); return this.startup; }
+
+  cleanup(now = Date.now()) {
+    // Drain already admitted messages, but gate new admissions behind maintenance.
+    // Messages otherwise remain concurrent (one slow Lark card must not block others).
+    const admitted = [...this.admissions];
+    const operation = this.maintenance.then(async () => {
+      await Promise.allSettled(admitted);
+      if (this.closing || !this.config.cleanupEnabled) return;
+      this.cleaning = true;
+      try {
+        await this.start();
+        const report = await cleanupTasks(this.state, {
+          workspace: this.config.workspace, worktreeRoot: this.config.worktreeRoot,
+          retentionDays: this.config.cleanupRetentionDays,
+        }, new Set(this.active.keys()), now);
+        await this.state.save();
+        console.log(`每日清理：工作树 ${report.removedWorkspaces.length}；产物目录 ${report.removedArtifacts.length}；跳过 ${report.skipped}；失败 ${report.failed}`);
+        return report;
+      } finally {
+        this.cleaning = false;
+        this.pump();
+      }
+    });
+    this.maintenance = operation.then(() => {}, () => {});
+    return operation;
+  }
 
   private async restore() {
     for (const key of Object.keys(this.state.data.threads)) {
@@ -83,7 +113,7 @@ export class Bridge {
   private context(task: TaskRecord, text: string) {
     const fields = [`**任务 ID：** \`${task.id}\``];
     if (task.branch) fields.push(`**分支：** \`${inline(task.branch)}\``);
-    if (task.workspace) fields.push(`**工作目录：** \`${inline(task.workspace)}\``);
+    if (task.workspace) fields.push(`**工作目录：** \`${inline(task.workspace)}\`${task.workspaceCleanedAt !== undefined ? '（已清理）' : ''}`);
     return `${text.replace('/cancel 取消', `/cancel ${task.id} 取消`)}\n\n---\n${fields.join('\n\n')}`;
   }
   private progress(task: TaskRecord, update: TaskProgress, elapsed = 0) {
@@ -136,7 +166,14 @@ export class Bridge {
     return task;
   }
 
-  async receive(event: MessageEvent) {
+  receive(event: MessageEvent) {
+    const admission = this.maintenance.then(() => this.receiveOne(event));
+    this.admissions.add(admission);
+    void admission.then(() => this.admissions.delete(admission), () => this.admissions.delete(admission));
+    return admission;
+  }
+
+  private async receiveOne(event: MessageEvent) {
     const { message, sender } = event;
     if (this.closing || sender.sender_type !== 'user' || !['p2p', 'group'].includes(message.chat_type) || message.message_type !== 'text') return;
     const user = sender.sender_id?.open_id;
@@ -223,6 +260,10 @@ export class Bridge {
         if (!task) { task = this.current(key); if (task && this.busy(task)) task = undefined; }
       }
     }
+    if (task?.workspaceCleanedAt !== undefined) {
+      await send(`任务 ${task.id} 的工作目录已按保留策略清理，历史结果仍可用 /result 查看。请用 /task 描述 新建任务。`);
+      return;
+    }
     const pending = Object.values(this.state.data.tasks).filter(item => item.phase === 'queued').length;
     if (this.active.size + pending >= this.config.parallel + this.config.queued) { await send('并行名额和排队队列已满，请稍后重试。'); return; }
     const now = Date.now();
@@ -263,7 +304,7 @@ export class Bridge {
   }
 
   private pump() {
-    if (this.closing) return;
+    if (this.closing || this.cleaning) return;
     while (this.active.size < this.config.parallel) {
       const task = Object.values(this.state.data.tasks).filter(item => item.phase === 'queued').sort((a, b) => a.queuedAt - b.queuedAt).find((item, index, queue) => {
         if (!this.ready.has(item.id) || (item.group && queue.slice(0, index).some(earlier => earlier.ownerKey === item.ownerKey))) return false;
@@ -336,6 +377,8 @@ export class Bridge {
 
   async shutdown() {
     this.closing = true;
+    await this.maintenance;
+    await Promise.allSettled([...this.admissions]);
     for (const runtime of this.active.values()) runtime.controller.abort();
     await Promise.allSettled([...this.active.values()].map(runtime => runtime.done));
     await this.state.save();

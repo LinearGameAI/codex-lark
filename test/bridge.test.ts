@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, access } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Bridge, chunks, type MessageEvent } from '../src/bridge.ts';
@@ -10,7 +12,7 @@ import { codexEnvironment, type Runner } from '../src/runner.ts';
 import type { Config } from '../src/config.ts';
 import type { TaskCardFactory } from '../src/progress.ts';
 import type { ReferenceReader } from '../src/references.ts';
-import type { TaskWorkspaces } from '../src/workspaces.ts';
+import { GitWorkspaces, type TaskWorkspaces } from '../src/workspaces.ts';
 
 function event(text: string, id = Math.random().toString(), user = 'ou_owner'): MessageEvent {
   return { sender: { sender_type: 'user', sender_id: { open_id: user } }, message: { message_id: id, chat_id: 'chat', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text }) } };
@@ -26,8 +28,9 @@ async function setup(t: { after(fn: () => Promise<void>): void }, runner: Runner
   const finals: string[] = []; const updates: string[] = [];
   const config: Config = {
     workspace: dir, statePath: state.path, allowed: new Set(['ou_owner']), timeout: 5000,
-    sandbox: 'workspace-write', domain: 'lark', secretId: 'test', region: undefined, model: undefined,
+    sandbox: 'workspace-write', networkAccess: false, domain: 'lark', secretId: 'test', region: undefined, model: undefined,
     parallel: 2, queued: 20, worktreeRoot: join(dir, 'worktrees'),
+    cleanupEnabled: true, cleanupRetentionDays: 7,
   };
   const workspaces: TaskWorkspaces = { prepare: async task => ({ workspace: task.workspace || join(dir, task.id), branch: task.branch || `codex/task-${task.id}` }) };
   const startTask: TaskCardFactory = factory ?? (async (id, text, existing) => {
@@ -362,4 +365,56 @@ test('后续普通续聊不重复读取上一轮引用，排队引用信息会�
   assert.equal(Object.values(saved.data.tasks)[0]!.reference?.messageId, 'source');
   await env.bridge.receive(groupEvent('继续')); await until(() => env.finals.length === 2);
   assert.equal(reads, 1);
+});
+
+test('每日清理与续聊互斥，回收后保留结果并明确拒绝旧任务续聊', async t => {
+  const env = await setup(t, immediate);
+  const exec = promisify(execFile);
+  const git = (...args: string[]) => exec('git', ['-C', env.config.workspace, ...args]);
+  await git('init', '-q');
+  await git('config', 'user.name', 'Codex test'); await git('config', 'user.email', 'test@example.com');
+  await writeFile(join(env.config.workspace, '.gitignore'), 'worktrees/\nstate.json*\n');
+  await git('add', '.gitignore'); await git('commit', '-m', 'initial');
+  const manager = new GitWorkspaces(env.config.workspace, env.config.worktreeRoot);
+  env.workspaces.prepare = task => manager.prepare(task);
+  await env.bridge.receive(event('/task first'));
+  await until(() => env.finals.length === 1);
+  await new Promise(resolve => setImmediate(resolve));
+  const task = Object.values(env.state.data.tasks)[0]!;
+  await env.bridge.receive(event('/new'));
+  task.updatedAt = 0;
+  await env.state.save();
+  let release!: () => void; let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  t.after(() => { release(); });
+  const originalSave = env.state.save.bind(env.state);
+  let block = true;
+  env.state.save = async () => {
+    if (block) { entered(); await pause; }
+    return originalSave();
+  };
+  const cleanup = env.bridge.cleanup();
+  await started;
+  let continued = false;
+  const resume = env.bridge.receive(event(`/continue ${task.id} next`)).then(() => { continued = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(continued, false, '清理期间的续聊必须等待维护锁');
+  block = false; release();
+  const report = await cleanup; await resume;
+  assert.deepEqual(report?.removedWorkspaces, [task.workspace]);
+  assert.ok(task.workspaceCleanedAt);
+  await assert.rejects(access(task.workspace!));
+  assert.ok(env.replies.some(item => /工作目录已按保留策略清理/.test(item.text)));
+  await env.bridge.receive(event(`/result ${task.id}`));
+  assert.match(env.replies.at(-1)!.text, /任务完成/);
+  assert.equal(env.finals.length, 1, '回收后的旧任务不能启动第二次执行');
+});
+
+test('每日清理开关禁用时不访问工作树或影响已有任务', async t => {
+  const env = await setup(t, immediate);
+  env.config.cleanupEnabled = false;
+  assert.equal(await env.bridge.cleanup(), undefined);
+  await env.bridge.receive(event('still works'));
+  await until(() => env.finals.length === 1);
 });

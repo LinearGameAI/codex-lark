@@ -15,6 +15,7 @@ export type TaskRecord = {
   messageIds: string[];
   cardId?: string;
   workspace?: string;
+  workspaceCleanedAt?: number;
   branch?: string;
   baseCommit?: string;
   threadId?: string;

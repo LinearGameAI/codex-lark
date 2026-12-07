@@ -76,3 +76,31 @@ test('旧版状态可读取，新增任务状态与白名单配置校验', async
   await assert.rejects(readConfig({ CODEX_WORKSPACE: dir, MAX_PARALLEL_TASKS: '0' }));
   await assert.rejects(readConfig({ CODEX_WORKSPACE: dir, MAX_QUEUED_TASKS: '-1' }));
 });
+
+test('清理默认启用且保留7天，禁用/当晚清理可配置，非法配置拒绝启动', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-cleanup-config-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const defaults = await readConfig({ CODEX_WORKSPACE: dir });
+  assert.equal(defaults.cleanupEnabled, true); assert.equal(defaults.cleanupRetentionDays, 7);
+  const configured = await readConfig({ CODEX_WORKSPACE: dir, TASK_CLEANUP_ENABLED: 'false', TASK_CLEANUP_RETENTION_DAYS: '0' });
+  assert.equal(configured.cleanupEnabled, false); assert.equal(configured.cleanupRetentionDays, 0);
+  for (const invalid of ['', '   ', '-1', '0.5', '3651', 'Infinity', 'seven']) {
+    await assert.rejects(readConfig({ CODEX_WORKSPACE: dir, TASK_CLEANUP_RETENTION_DAYS: invalid }));
+  }
+  await assert.rejects(readConfig({ CODEX_WORKSPACE: dir, TASK_CLEANUP_ENABLED: 'yes' }));
+});
+
+test('任务联网必须显式开启，不改变文件系统沙箱，非法开关拒绝启动', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-network-config-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const defaults = await readConfig({ CODEX_WORKSPACE: dir });
+  assert.equal(defaults.networkAccess, false);
+  const enabled = await readConfig({ CODEX_WORKSPACE: dir, CODEX_NETWORK_ACCESS: 'true' });
+  assert.equal(enabled.networkAccess, true);
+  assert.equal(enabled.sandbox, 'workspace-write');
+  const disabled = await readConfig({ CODEX_WORKSPACE: dir, CODEX_NETWORK_ACCESS: 'false' });
+  assert.equal(disabled.networkAccess, false);
+  for (const invalid of ['', ' ', 'yes', 'TRUE', '1']) {
+    await assert.rejects(readConfig({ CODEX_WORKSPACE: dir, CODEX_NETWORK_ACCESS: invalid }));
+  }
+});

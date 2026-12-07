@@ -2,7 +2,8 @@
 
 通过 Lark 私聊或群聊驱动本机 Codex 执行任务，使用 Lark 官方 Node SDK 的 WebSocket 长连接、Codex 官方 TypeScript SDK 和 AWS Secrets Manager。不需要公网服务器或 HTTP 回调。
 
-AWS 常驻部署、机器登录和服务管理见 [部署说明](./deploy/README.md)。
+AWS 当前部署在 `us-west-2` 的 `i-07f85f6a8ece79bd9`（Amazon Linux 2023 / `m7i.xlarge`），服务、Lark 长连接和机器端 Codex 执行已验证；当前实例已启用任务联网。登录、CLI 与服务管理见 [部署说明](./deploy/README.md)。
+仓库执行与安全维护约定见 [AGENTS.md](./AGENTS.md)。
 
 ## 安装与配置
 
@@ -25,6 +26,7 @@ LARK_DOMAIN=lark
 ALLOWED_OPEN_IDS=ou_你的ID
 CODEX_WORKSPACE=/absolute/path/to/your/project
 CODEX_SANDBOX=workspace-write
+CODEX_NETWORK_ACCESS=false
 ```
 
 Secret 必须是 JSON，包含 `simple-codex-app-id` 和 `simple-codex-app-secret`。服务使用 AWS SDK 默认凭据链，支持本地 AWS 登录、环境变量、`AWS_PROFILE` 或 IAM role。角色需要对该 Secret 的 `secretsmanager:GetSecretValue`，使用客户管理 KMS 密钥时还需对应的 `kms:Decrypt`。不要把密钥复制到项目配置。
@@ -84,13 +86,28 @@ npm start            # 前台启动；保持此进程和机器在线
 
 默认同时运行 2 个任务，额外最多排队 20 个；队列满时明确拒绝，取消或完成后自动补位。`MAX_PARALLEL_TASKS` 可设为 1–8，`MAX_QUEUED_TASKS` 可设为 0–100。当前 AWS m7i.xlarge（4 vCPU / 16 GiB）部署设为 4 个并发名额；仓库默认仍为 2。提高并发需评估 CPU、内存和 ChatGPT 额度。`TASK_TIMEOUT_MS` 默认 30 分钟，从任务开始执行时计时，不包括排队。消息 ID 持久化去重一天。
 
-每个新任务使用独立 Git worktree 和 `codex/task-txxxxxxxx` 分支。`CODEX_WORKSPACE` 必须指向已有提交的 Git 仓库根目录。新任务基于该仓库的已提交 HEAD 创建，不会复制原目录里的未提交或未跟踪文件，也不会自动复制 node_modules、密钥或环境配置。需要依赖的项目应在各自目录安装/准备依赖；任务仍受当前网络沙箱限制。目录默认保存在 [.data/worktrees/](./.data/worktrees/)，可以通过 `TASK_WORKTREE_ROOT` 更改。
+每个新任务使用独立 Git worktree 和 `codex/task-txxxxxxxx` 分支。`CODEX_WORKSPACE` 必须指向已有提交的 Git 仓库根目录。新任务基于该仓库的已提交 HEAD 创建，不会复制原目录里的未提交或未跟踪文件，也不会自动复制 node_modules、密钥或环境配置。需要依赖的项目应在各自目录安装/准备依赖；若需拉取仓库或在线安装依赖，需配置 `CODEX_NETWORK_ACCESS=true`，并确保实例本身的 DNS 与出站网络可用。目录默认保存在 [.data/worktrees/](./.data/worktrees/)，可以通过 `TASK_WORKTREE_ROOT` 更改。
 
-任务卡片会显示 ID、分支及目录，修改保留在对应 worktree，不自动合并回主目录。需要合并时应先检查并提交该任务分支上的修改，再按正常 Git 流程 merge/cherry-pick。完成、取消和失败都不会自动删除目录。已有旧版本会话会复用原工作目录和线程，保留原有未提交修改；同一个目录或任务不会被同时执行两次。
+任务卡片会显示 ID、分支及目录，修改保留在对应 worktree，不自动合并回主目录。需要合并时应先检查并提交该任务分支上的修改，再按正常 Git 流程 merge/cherry-pick。完成、取消和失败时不立即删除目录；符合下述安全条件的闲置目录会在每日清理时回收。已有旧版本会话会复用原工作目录和线程，保留原有未提交修改；同一个目录或任务不会被同时执行两次。
+
+### 每日安全清理
+
+服务进程内按北京时间（`Asia/Shanghai`）**每日 00:00** 执行一次，不依赖系统时区或外部 timer。`TASK_CLEANUP_ENABLED` 默认 `true`，设为 `false` 可禁用；`TASK_CLEANUP_RETENTION_DAYS` 默认 `7`，可设为 `0–3650` 的整数，`0` 表示当晚、`1` 表示隔天达到闲置条件后即可清理。服务不在线时不执行，启动后也不补跑错过的清理；不会为清理中断正在运行的任务。
+
+- 只评估服务管理的任务目录，且关联任务均已结束、超过闲置保留期。共享同一 workspace 的任务合并评估；任一关联任务仍是当前上下文、排队中、运行中或正在执行，该目录都保留。主工作目录和非托管目录不清理。
+- 可再生产物仅限 `node_modules`、`dist`、`build`、`coverage`、`.next`、`.nuxt`、`.turbo` 目录；同时满足被 Git 忽略、不含 tracked 文件、不是符号链接且不嵌套 Git 仓库时才允许删除。不把源代码当作产物删除；未提交修改、未合并提交和未知 ignored 文件始终保留。产物清掉后，续聊前可能需要重新安装依赖或构建。
+- 整个 worktree 仅在工作区干净、无需要保留的文件，且其 HEAD 已被主工作目录 HEAD 包含时，用不带 `--force` 的 `git worktree remove` 移除。任务分支、历史与最近结果保留；已回收整个目录的任务不能 `/continue`，请用 `/task 描述` 创建新任务，旧结果仍可 `/result 任务ID` 查询。
+- 日志仅记录清理数量、跳过与失败统计，不记录文件内容或凭据。不要用全局 `rm` 或 `git clean -fdx` 代替这些检查。
+
+当前实例已部署上述清理逻辑，启用北京时间每日 00:00 清理及 7 天闲置保留期。后续配置修改需在没有活跃任务时重启服务；服务正常运行不代表 ChatGPT 已完成登录。
 
 ## 执行与凭据边界
 
-默认 `workspace-write` 沙箱，禁用任务网络访问，超出沙箱的操作直接失败。可以设置 `CODEX_SANDBOX=read-only`。服务没有聊天端提权命令；执行审批策略是 `never`，不会卡在无人可见的审批提示。SDK 执行时只把必要环境变量传给子进程，不传 AWS/Lark 凭据或 API key。但这不是操作系统级的凭据隔离：Codex 仍可能读取当前系统用户能访问的文件，部署给多人使用时应使用专门系统账号与工作目录。
+默认 `workspace-write` 沙箱，超出文件写入沙箱的操作直接失败；也可以设置 `CODEX_SANDBOX=read-only`。任务命令联网由 `CODEX_NETWORK_ACCESS` 独立控制，仅接受 `true` / `false`，仓库默认 `false`；需要拉取仓库或在线安装依赖时可设为 `true`，配置修改需在无活跃任务时重启服务。它不是服务 AWS/Lark 通信的总开关，也不改变文件写入沙箱、`never` 审批策略或服务用户权限；开启联网不等于 root 权限或宿主机任意写入权限。
+
+GitHub 登录只解决仓库身份与授权，不会开启任务网络。访问私有仓库应在服务运行机器上以 `codex` 用户执行 `gh auth login`、`gh auth setup-git`，并用 `gh auth status` 检查；其他账号登录不能代表 `codex` 用户已授权。已登录仍出现 GitHub DNS 解析失败时，应先检查任务网络开关、实例 DNS 和出站网络，而不是重复登录。具体命令见 [部署说明](./deploy/README.md)。
+
+服务没有聊天端提权命令；执行审批策略是 `never`，不会卡在无人可见的审批提示。SDK 执行时只把必要环境变量传给子进程，不传 AWS/Lark 凭据或 API key。但这不是操作系统级的凭据隔离：Codex 仍可能读取当前系统用户能访问的文件，部署给多人使用时应使用专门系统账号与工作目录。
 
 [.env.prod](./.env.prod)、[.data/](./.data/) 和日志均被 Git 忽略。AWS Secret 只读入服务内存；不记录原始 SDK 错误对象、消息正文或命令输出。任务结果会作为机器人回复发送至 Lark，Codex 自身仍会按本机配置保存历史。ChatGPT 登录缓存由 Codex 管理，切勿上传认证缓存。
 
@@ -109,3 +126,5 @@ npm run build
 测试覆盖权限拒绝、群聊隔离与共享上下文、同群排队、四群并行、重启续聊、去重、真实 worktree 同文件并行写入、调度限额与排队、指定任务续聊/取消、重启恢复、旧会话迁移、超时、进度卡片、Secret 校验和中文长消息切分。真实 Lark 端到端验证需要发布应用、配置事件权限并发送一条私聊消息。
 
 官方文档：[Codex SDK](https://developers.openai.com/codex/sdk/)、[Codex ChatGPT 登录](https://developers.openai.com/codex/auth/)、[Lark Node SDK](https://github.com/larksuite/node-sdk)。
+
+团队多用户文档读取的独立服务见 [团队文档只读 MCP](./docs/team-docs-mcp.md)。

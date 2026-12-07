@@ -1,0 +1,27 @@
+[Unit]
+Description=Team Lark documents read-only MCP
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=codex-lark-docs
+Group=codex-lark-docs
+WorkingDirectory=/opt/codex-lark-docs/current
+EnvironmentFile=/etc/codex-lark-docs/service.env
+ExecStart=/usr/bin/node --max-old-space-size=128 /opt/codex-lark-docs/current/dist/docs-mcp/index.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+MemoryMax=256M
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StateDirectory=codex-lark-docs
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/codex-lark-docs
+
+[Install]
+WantedBy=multi-user.target

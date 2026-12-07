@@ -62,7 +62,7 @@ export function createRunner(config: Config): Runner {
     workingDirectory: config.workspace,
     sandboxMode: config.sandbox,
     approvalPolicy: 'never',
-    networkAccessEnabled: false,
+    networkAccessEnabled: config.networkAccess,
     skipGitRepoCheck: true,
     ...(config.model ? { model: config.model } : {}),
   };
