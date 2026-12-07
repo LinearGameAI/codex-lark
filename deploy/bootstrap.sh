@@ -20,7 +20,7 @@ tar -xJf "$NODE_ARCHIVE" -C /usr/local --strip-components=1
 
 id codex >/dev/null 2>&1 || useradd --create-home --shell /bin/bash codex
 install -d -o root -g root -m 755 /opt/codex-lark
-git clone --branch main --single-branch https://github.com/simple5960/codex-lark.git /opt/codex-lark
+git clone --branch main --single-branch https://github.com/LinearGameAI/codex-lark.git /opt/codex-lark
 cd /opt/codex-lark
 git checkout "${CODEX_LARK_REVISION:-main}"
 # Use the official npm registry on AWS, preserving package integrity checks.
@@ -33,7 +33,7 @@ npm ci --omit=dev --no-audit --no-fund --registry=https://registry.npmjs.org
 
 install -d -o codex -g codex -m 700 /opt/codex-lark/.data /home/codex/.codex
 install -d -o codex -g codex -m 755 /srv/codex
-sudo -u codex git clone https://github.com/simple5960/codex-lark.git /srv/codex/workspace
+sudo -u codex git clone https://github.com/LinearGameAI/codex-lark.git /srv/codex/workspace
 cat > /home/codex/.codex/config.toml <<'EOF'
 cli_auth_credentials_store = "file"
 EOF

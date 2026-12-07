@@ -15,15 +15,15 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/simple5960/codex-lark.git"
+    "url": "git+https://github.com/LinearGameAI/codex-lark.git"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "bugs": {
-    "url": "https://github.com/simple5960/codex-lark/issues"
+    "url": "https://github.com/LinearGameAI/codex-lark/issues"
   },
-  "homepage": "https://github.com/simple5960/codex-lark#readme",
+  "homepage": "https://github.com/LinearGameAI/codex-lark#readme",
   "dependencies": {
     "@aws-sdk/client-secrets-manager": "^3.1170.0",
     "@larksuiteoapi/node-sdk": "^1.76.0",

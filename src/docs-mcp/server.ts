@@ -21,8 +21,15 @@ export function createDocsApp(config: DocsServiceConfig, store: DocsStore, lark:
       'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" });
     if (!req.headers.host || !allowedHosts.has(req.headers.host.toLowerCase())) { res.status(421).json({ error: 'invalid_host' }); return; }
     const origin = req.get('origin');
-    if (origin && origin !== config.publicUrl.origin && !config.allowedRedirectOrigins.has(origin)) { res.status(403).json({ error: 'invalid_origin' }); return; }
-    if (origin) { res.set('Access-Control-Allow-Origin', origin); res.vary('Origin'); }
+    const trustedOrigin = origin === config.publicUrl.origin || (origin !== undefined && config.allowedRedirectOrigins.has(origin));
+    // OAuth authorization is a cross-site browser navigation, not a data call.
+    // It only creates a new consent transaction; the POST still requires our
+    // origin, browser cookie and CSRF token before redirecting to Lark.
+    const authorizationNavigation = (req.method === 'GET' || req.method === 'HEAD') && ['/authorize', '/lark/callback'].includes(req.path);
+    if (origin && !trustedOrigin && !authorizationNavigation) {
+      res.status(403).json({ error: 'invalid_origin', ...(req.path === '/consent' ? { hint: 'Open authorization in an external browser, not an embedded preview.' } : {}) }); return;
+    }
+    if (origin && trustedOrigin) { res.set('Access-Control-Allow-Origin', origin); res.vary('Origin'); }
     res.set({ 'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Authorization, Content-Type, MCP-Protocol-Version, MCP-Session-Id, Mcp-Method, Mcp-Name, Last-Event-ID',
       'Access-Control-Expose-Headers': 'WWW-Authenticate, MCP-Session-Id, MCP-Protocol-Version' });

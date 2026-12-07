@@ -107,7 +107,7 @@ async function fixture(t: TestContext) {
     if (!headers.has('Host')) headers.set('Host', 'mcp.yoroll.io');
     return httpFetch(base + path, { ...init, headers, redirect: 'manual' });
   };
-  async function authorize(user = 'alice', name = 'Integration client') {
+  async function authorize(user = 'alice', name = 'Integration client', callbackOrigin?: string) {
     const registered = await request('/register', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ client_name: name, redirect_uris: ['https://client.example/callback'], token_endpoint_auth_method: 'none' }) });
     assert.equal(registered.status, 201);
@@ -124,7 +124,7 @@ async function fixture(t: TestContext) {
       body: new URLSearchParams({ request_id: id, csrf_token: csrf, decision: 'approve' }) });
     assert.equal(approved.status, 302);
     const upstream = new URL(approved.headers.get('location')!);
-    const callback = await request(`/lark/callback?${new URLSearchParams({ state: upstream.searchParams.get('state')!, code: user })}`, { headers: { cookie } });
+    const callback = await request(`/lark/callback?${new URLSearchParams({ state: upstream.searchParams.get('state')!, code: user })}`, { headers: { cookie, ...(callbackOrigin ? { Origin: callbackOrigin } : {}) } });
     assert.equal(callback.status, 302);
     const redirect = new URL(callback.headers.get('location')!);
     assert.equal(redirect.origin, 'https://client.example');
@@ -285,4 +285,36 @@ test('受信浏览器MCP预检无需Bearer返回204并允许认证/MCP头，恶�
   const malicious = await f.request('/lark/mcp', { method: 'OPTIONS', headers: { Origin: 'https://attacker.example', 'Access-Control-Request-Method': 'POST' } });
   assert.equal(malicious.status, 403); assert.equal(malicious.headers.get('access-control-allow-origin'), null);
   assert.equal(f.lark.reads.length, 0);
+});
+
+test('OAuth授权页允许跨站或opaque Origin导航，但不开放跨站读取或同意提交', async t => {
+  const f = await fixture(t);
+  const registered = await f.request('/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_name: 'Navigation client', redirect_uris: ['https://client.example/callback'], token_endpoint_auth_method: 'none' }) });
+  assert.equal(registered.status, 201);
+  const client = await registered.json() as OAuthClientInformationFull;
+  const query = new URLSearchParams({ client_id: client.client_id, redirect_uri: client.redirect_uris[0]!, response_type: 'code', code_challenge: challenge, code_challenge_method: 'S256', scope: 'docs:read', resource: RESOURCE });
+  for (const origin of ['null', 'https://unlisted-client.example']) {
+    const page = await f.request(`/authorize?${query}`, { headers: { Origin: origin } });
+    assert.equal(page.status, 200); assert.equal(page.headers.get('access-control-allow-origin'), null);
+    const html = await page.text(); const cookie = page.headers.get('set-cookie')!.split(';')[0]!;
+    const id = html.match(/name="request_id" value="([^"]+)"/)![1]!;
+    const csrf = html.match(/name="csrf_token" value="([^"]+)"/)![1]!;
+    const body = new URLSearchParams({ request_id: id, csrf_token: csrf, decision: 'approve' });
+    const unsafe = await f.request('/consent', { method: 'POST', headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+    assert.equal(unsafe.status, 403); assert.equal(unsafe.headers.get('location'), null);
+    const safe = await f.request('/consent', { method: 'POST', headers: { Origin: PUBLIC_ORIGIN, Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+    assert.equal(safe.status, 302);
+  }
+});
+
+test('上游OAuth跨站GET回调允许opaque Origin，仍校验cookie/state且数据接口不放开', async t => {
+  const f = await fixture(t);
+  const { tokens } = await f.authorize('alice', 'Cross-site callback client', 'null');
+  const client = await f.connect(tokens);
+  assert.equal((await client.listTools()).tools.length, 1);
+  const forged = await f.request('/lark/callback?state=wrong&code=wrong', { headers: { Origin: 'null' } });
+  assert.equal(forged.status, 400); assert.equal(forged.headers.get('location'), null);
+  const data = await f.rpc(tokens.access_token, '/lark/mcp', { headers: { Host: 'mcp.yoroll.io', Origin: 'null', Authorization: `Bearer ${tokens.access_token}`, 'Content-Type': 'application/json' } });
+  assert.equal(data.status, 403);
 });
