@@ -4,6 +4,8 @@
 
 另提供独立运行的[团队文档只读 MCP 服务](./docs/team-docs-mcp.md)：各 AI 客户端通过成员自己的 Lark OAuth 读取其有权访问的文档，入口为 `https://mcp.yoroll.io/lark/mcp`，不共享个人 Token，也不覆盖原管理 MCP。
 
+**给同事接入使用：**[团队 Lark 文档 MCP 成员使用指南](./docs/mcp-user-guide.md)（含 Codex、Cursor、Claude 和 ChatGPT 的配置、授权与常见问题）。
+
 AWS 当前部署在 `us-west-2` 的 `i-07f85f6a8ece79bd9`（Amazon Linux 2023 / `m7i.xlarge`），服务、Lark 长连接和机器端 Codex 执行已验证；当前实例已启用任务联网。登录、CLI 与服务管理见 [部署说明](./deploy/README.md)。
 仓库执行与安全维护约定见 [AGENTS.md](./AGENTS.md)。
 
