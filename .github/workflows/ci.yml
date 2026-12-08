@@ -1,0 +1,139 @@
+name: CI and docs deployment
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify code and browser authorization
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+      - name: Use the public npm registry
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          lock = Path('package-lock.json')
+          lock.write_text(lock.read_text().replace('https://registry.npmmirror.com/', 'https://registry.npmjs.org/'))
+          PY
+      - name: Install verification dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+      - name: Run unit and integration tests
+        run: npm test
+      - name: Check TypeScript
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Test deployment safety
+        run: npm run test:deploy
+      - name: Verify real browser authorization
+        env:
+          DOCS_CHROME_EXECUTABLE: /usr/bin/google-chrome
+        run: npm run test:browser
+      - name: Retain verified JavaScript build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-build
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Deploy the existing ARM docs service
+    needs: verify
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: codex-lark-docs-production
+      cancel-in-progress: false
+    env:
+      DOCS_DEPLOY_ROLE_ARN: ${{ vars.DOCS_DEPLOY_ROLE_ARN }}
+      DOCS_DEPLOY_BUCKET: ${{ vars.DOCS_DEPLOY_BUCKET }}
+    steps:
+      - name: Require dedicated deployment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$DOCS_DEPLOY_ROLE_ARN" =~ ^arn:aws:iam::875891936489:role/[A-Za-z0-9_+=,.@/-]+$ ]]; then
+            echo '::error::Set repository variable DOCS_DEPLOY_ROLE_ARN to a dedicated role that trusts this repository main branch.'
+            exit 1
+          fi
+          if [[ ! "$DOCS_DEPLOY_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ || "$DOCS_DEPLOY_BUCKET" == *..* ]]; then
+            echo '::error::Set repository variable DOCS_DEPLOY_BUCKET to the release bucket authorized for the dedicated role and target instance.'
+            exit 1
+          fi
+      - name: Check out the same verified revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up ARM Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+      - name: Download the verified JavaScript build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docs-build
+          path: dist/
+      - name: Use the public npm registry
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          lock = Path('package-lock.json')
+          lock.write_text(lock.read_text().replace('https://registry.npmmirror.com/', 'https://registry.npmjs.org/'))
+          PY
+      - name: Install ARM production dependencies without lifecycle scripts
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+      - name: Verify the compiled release without real user credentials
+        run: node deploy/docs-mcp-smoke.mjs
+      - name: Package the ARM release before requesting AWS credentials
+        run: python3 deploy/package-docs-release.py --output "$RUNNER_TEMP/docs-release.tar.gz" --commit "$GITHUB_SHA"
+      - name: Ensure AWS CLI is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v aws >/dev/null 2>&1; then
+            curl --fail --silent --show-error --location --retry 2 https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip -o "$RUNNER_TEMP/awscliv2.zip"
+            unzip -q "$RUNNER_TEMP/awscliv2.zip" -d "$RUNNER_TEMP/awscli-extract"
+            "$RUNNER_TEMP/awscli-extract/aws/install" --install-dir "$RUNNER_TEMP/aws-cli" --bin-dir "$RUNNER_TEMP/aws-bin"
+            printf '%s\n' "$RUNNER_TEMP/aws-bin" >> "$GITHUB_PATH"
+          fi
+      - name: Obtain short-lived AWS credentials through OIDC
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.DOCS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+          allowed-account-ids: '875891936489'
+          role-session-name: docs-${{ github.run_id }}
+          role-duration-seconds: 1800
+          retry-max-attempts: 3
+          unset-current-credentials: true
+          mask-aws-account-id: true
+      - name: Upload and deploy only the document service
+        run: |
+          python3 deploy/docs-mcp-action-deploy.py \
+            --archive "$RUNNER_TEMP/docs-release.tar.gz" \
+            --bucket "$DOCS_DEPLOY_BUCKET" \
+            --commit "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT"

@@ -6,6 +6,8 @@
 
 **给同事接入使用：**[团队 Lark 文档 MCP 成员使用指南](./docs/mcp-user-guide.md)（含 Codex、Cursor、Claude 和 ChatGPT 的配置、授权与常见问题）。
 
+本仓库提供 [GitHub Action](./.github/workflows/ci.yml)：PR 和 `main` push 验证代码，`main` push / 手动运行可发布独立文档 MCP。生产部署须先配置本仓库专用的 AWS OIDC 角色与发布桶；缺配置会明确失败，不会借用其他仓库角色。当前线上状态与配置步骤见[维护手册](./docs/team-docs-mcp.md#github-actions发布文档服务)。该 Action 不部署或重启群机器人。
+
 AWS 当前部署在 `us-west-2` 的 `i-07f85f6a8ece79bd9`（Amazon Linux 2023 / `m7i.xlarge`），服务、Lark 长连接和机器端 Codex 执行已验证；当前实例已启用任务联网。登录、CLI 与服务管理见 [部署说明](./deploy/README.md)。
 仓库执行与安全维护约定见 [AGENTS.md](./AGENTS.md)。
 

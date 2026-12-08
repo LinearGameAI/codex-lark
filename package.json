@@ -10,6 +10,7 @@
     "login:device": "codex login --device-auth",
     "login:status": "codex login status",
     "test": "node --test test/*.test.ts",
+    "test:deploy": "python3 -m unittest discover -s test -p 'deploy_*_test.py'",
     "test:browser": "DOCS_BROWSER_TEST=1 node --test test/docs-browser.test.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
     "build": "tsc"

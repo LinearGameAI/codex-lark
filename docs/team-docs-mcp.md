@@ -14,6 +14,8 @@
 
 MCP 访问 Token 从 1 小时调整为 24 小时的源码已完成，146 项常规测试、类型检查与构建通过。发布包已上传；部署请求遇到 SSM document-worker IPC 异常，后续管理命令也未能返回有效结果，因此**尚未核实线上 24 小时策略生效**。公网文档健康检查仍为 200；不因管理通道异常重启实例或清除成员授权。该调整不改变上游 Lark Token 或其他授权流程的期限，恢复管理通道后需核对实际发布目录并验证新签发及刷新换发的 `expires_in`。
 
+现已提供本仓库的 push 触发 Action 配置，见下文[GitHub Actions 发布文档服务](#github-actions发布文档服务)。截至本次配置准备，仓库还没有专用的 AWS 部署角色变量；其他仓库的角色不信任 `codex-lark`，不得借用。Action 配置、触发和代码验证均不代表 24 小时策略已在线生效，仍须以实际部署任务的结果为准。
+
 源码仓库现为 [LinearGameAI/codex-lark](https://github.com/LinearGameAI/codex-lark)，迁移保留历史及原公开可见性；原个人仓库链接由 GitHub 重定向。
 
 源码仍由本仓库维护，但文档服务是独立进程，不是 Lark 机器人内的共享管理员工具：
@@ -153,6 +155,45 @@ Lark App Secret 继续由 AWS SDK 默认 IAM 凭据链读取 `us-west-2` 的 `si
 bootstrap 固定的团队保存在数据库中，不因进程重启丢失。之后如改用显式租户名单，可填入已确认的 `DOCS_MCP_ALLOWED_TENANTS`，再移除 bootstrap 管理员配置；**两项不能同时为空**。不要通过删除状态库来“解除”团队限制。
 
 `DOCS_MCP_PUBLIC_URL` 必须是 origin `https://mcp.yoroll.io`，`DOCS_MCP_PATH=/lark/mcp`。默认公网客户端 origin 白名单可通过 `DOCS_MCP_REDIRECT_ORIGINS` 和 `DOCS_MCP_METADATA_ORIGINS` 覆盖；配置值是完整替换列表，仅填可信 HTTPS origin，不加入通配符、私网地址或任意用户提供的域名。
+
+## GitHub Actions：发布文档服务
+
+[工作流](../.github/workflows/ci.yml) 使用 GitHub-hosted runner，不在业务实例注册公共仓库的 self-hosted runner：
+
+- PR、`main` push 和 `workflow_dispatch` 都运行单元/集成测试、类型检查、构建、部署安全测试及真实 Chrome 授权回归。验证任务仅有 `contents: read`，不申请 AWS 凭据。
+- 部署任务只接受 `main` 的 push 或手动运行，具有 `contents: read` 和 `id-token: write`，通过 OIDC 换取短期 AWS 凭据。PR 不执行部署，不配置长期 AWS Access Key 或个人 CLI 登录缓存。
+- x64 验证产生纯 JavaScript `dist`，ARM runner 为同一个提交安装 ARM 生产依赖、运行不使用真实成员 Token 的发行包 smoke，再打包；这些步骤在请求 AWS 凭据之前完成。不会把 macOS/x64 的 `node_modules` 复制到 ARM 业务机，也不在小内存业务机执行完整 `npm ci`。
+- 部署只面向 `us-east-1` 的 `i-024fa6ac639682ce6`。工作流串行发布且不取消进行中的部署；远端发布锁防止重叠切换。仅切换 `codex-lark-docs` 的独立发布版本，保留私有数据库、key、环境文件及旧发布目录，不更新群机器人、旧管理 MCP 或 Caddy。
+
+### 管理员准备专用 OIDC 角色
+
+已有 `yoroll-admin-mcp-github-deploy` 的信任范围属于 `yoroll-admin-mcp`，不能用于本仓库。由 AWS 管理员为 `codex-lark` 创建或选择专用部署角色，参考：
+
+- [信任策略模板](../deploy/github-docs-trust-policy.json)：绑定本仓库不可变 ID 与 `main`，受众为 `sts.amazonaws.com`。本仓库当前启用不可变 subject，精确值为 `repo:LinearGameAI@239332208/codex-lark@1462462939:ref:refs/heads/main`；不能套用不含 ID 的旧 subject 或改成组织通配符。
+- [权限策略模板](../deploy/github-docs-permissions-policy.json)：先将 `<DOCS_DEPLOY_BUCKET>` 替换为管理员指定的发布桶名，只允许写入 `releases/codex-lark-docs/*`、向这一台实例发送 `AWS-RunShellScript`，以及读取命令执行状态。模板不授予 Secrets Manager、IAM 修改或直接数据库读取权限；部署脚本也不读取成员 Token 或 key 内容。
+
+角色的 `ssm:SendCommand` 允许在指定实例上运行系统级发布脚本，因此只应信任本仓库受控的 `main`，不能给任意 PR 或其他仓库复用。角色信任采用分支 subject；若日后增加 GitHub Environment，需先核对实际 OIDC subject 并对应调整信任，不能直接沿用本模板。相关原理见 [GitHub 官方 OIDC 文档](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)。
+
+发布桶必须保持私有、支持工作流使用的 SSE-S3（AES256）加密，并且**实例自己的 IAM Role**另有 `s3:GetObject` 权限读取该桶的 `releases/codex-lark-docs/*`。这是实例下载发行包所需的权限，不要把实例的应用 Secret 或文档存储 key 放进发布桶。加密 key 仍只存于既有的本机私有文件。
+
+### 配置仓库变量并触发
+
+在仓库 **Settings → Secrets and variables → Actions → Variables** 配置两个非敏感变量：
+
+| 变量 | 内容 |
+| --- | --- |
+| `DOCS_DEPLOY_ROLE_ARN` | 上述专用 OIDC 部署角色 ARN，账号为 `875891936489`。 |
+| `DOCS_DEPLOY_BUCKET` | 管理员授权的发布桶名，不填完整 S3 URL。 |
+
+本次只提交工作流和策略模板，不自动创建角色、修改其他角色信任或填入个人 AWS 凭据。未设置这两个变量时，部署任务会在第一步明确报错并退出；验证任务仍可独立证明代码检查结果，不能把它当作部署成功。
+
+正常 push 到 `main` 即触发整个工作流；重试或人工发布时，可在 Actions 中选择 **CI and docs deployment → Run workflow → main**。Action 构建、ARM 打包与部署都使用同一个提交；任意第三方 Action 均固定完整提交 SHA。工作流会临时把公开 npm 镜像地址替换为官方 registry，并禁止依赖 lifecycle scripts，不把此构建时替换写回仓库。
+
+### 发布结果与失败处理
+
+发行包通过 [ARM 打包器](../deploy/package-docs-release.py) 白名单打包，由 [Action 部署驱动](../deploy/docs-mcp-action-deploy.py) 上传到发布桶并提交 SSM 命令。远端 [发布脚本](../deploy/docs-mcp-remote-deploy.sh) 先验证包、平台、空间及 [Token smoke](../deploy/docs-mcp-smoke.mjs)，再原子切换；新启动失败或健康验证失败时触发回滚，尝试恢复物理旧 release，不清除状态。编译模块 smoke 验证新签发和刷新后的 `expires_in` 约为 86,400 秒、refresh 仍为 30 天，不使用真实用户授权，也不修改真实文档。
+
+Action 不输出 SSM 原始命令正文或执行输出，不记录成员文档或 Token。成功发布还须验证文档服务 PID 的实际工作目录对应新 release、服务健康、匿名 MCP 请求为 401，以及旧管理 MCP / Caddy PID 未变化。**SSM worker 的 IPC 故障不会因为改用 GitHub 身份自动恢复**：失败或超时必须如实报告，先核对实例实际状态，不盲目重复切换，也不把 Action 已触发或健康页 200 当成完整发布成功。
 
 ## Caddy：只增加新路由
 

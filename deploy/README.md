@@ -1,5 +1,11 @@
 # AWS 常驻部署
 
+## GitHub Action 与服务范围
+
+本仓库的 [CI and docs deployment](../.github/workflows/ci.yml) 对 PR、`main` push 和手动运行执行验证。只有 `main` 的 push / 手动运行可以进入文档服务部署；须先由管理员准备**本仓库专用** OIDC 角色和发布桶，并设置 `DOCS_DEPLOY_ROLE_ARN`、`DOCS_DEPLOY_BUCKET` 两个仓库变量。缺少配置会明确失败，而不是跳过部署后显示成功。
+
+该工作流只发布 `us-east-1` 的 `i-024fa6ac639682ce6` 上的 `codex-lark-docs`，**不更新下文 `us-west-2` 的群机器人，也不重启旧管理 MCP 或 Caddy**。详细的权限模板、ARM 打包和发布验收见[文档服务维护手册](../docs/team-docs-mcp.md#github-actions发布文档服务)。Action 已触发或代码验证通过，不等于生产发布成功；24 小时 Token 的线上状态仍以维护手册记录和部署结果为准。
+
 ## 当前部署记录（2026-12-07）
 
 - 区域：`us-west-2`；实例：`i-07f85f6a8ece79bd9`。
@@ -9,7 +15,7 @@
 - `codex-lark` systemd 服务已 enabled / active，部署核验时重启计数为 0；AWS Secret、机器人验证成功，Lark WebSocket 已连接。机器端 Codex 执行已通过验证；如需登录或切换账号，按下述授权步骤操作。
 - 这是已有业务机器，原 `yoroll-lark-review` 的两个 Docker 容器仍健康运行；本次未替换、停止原业务，未给 `codex` 用户授予 Docker 组权限。
 
-服务采用已测试并校验完整性的源码快照发布。当前实现已提交并推送至 [LinearGameAI/codex-lark](https://github.com/LinearGameAI/codex-lark)，仓库从原个人账号迁入组织；线上实际版本以发布目录为准，不会因 GitHub main 更新就自动覆盖任务目录。远端任务基线仓库保留 deployment 快照提交和原有任务分支，不能对其强制重置或覆盖。
+群机器人采用已测试并校验完整性的源码快照发布。当前实现已提交并推送至 [LinearGameAI/codex-lark](https://github.com/LinearGameAI/codex-lark)，仓库从原个人账号迁入组织；群机器人线上实际版本以发布目录为准，不会因 GitHub main 更新就自动覆盖任务目录。文档 MCP 使用上述独立 Action；远端任务基线仓库保留 deployment 快照提交和原有任务分支，不能对其强制重置或覆盖。
 
 实例、磁盘和公网 IPv4 按 AWS 价格计费。本服务使用出站 Lark 长连接和 Session Manager，不需要为机器人新增公网 HTTP 回调、域名或负载均衡器。
 
