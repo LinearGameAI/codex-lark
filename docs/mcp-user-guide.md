@@ -130,7 +130,7 @@ claude mcp add --transport http yoroll-lark-docs --scope user https://mcp.yoroll
 
 ## 登录有效期
 
-24 小时版本部署生效后（发布状态见[维护手册](./team-docs-mcp.md#状态与边界)）：
+当前策略（24 小时版本已于 2026-12-08 部署并验证，记录见[维护手册](./team-docs-mcp.md#状态与边界)）：
 
 - MCP 访问 Token 最长有效 **24 小时**；支持 OAuth 刷新的客户端可自动续期，不代表每 24 小时都要扫码。
 - MCP 刷新 Token 有效 **30 天**。每次成功刷新会轮换 Token，并从该次刷新重新计算 30 天；连续 30 天未刷新则需重新登录。

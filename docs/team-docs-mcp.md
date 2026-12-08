@@ -4,15 +4,27 @@
 
 ## 状态与边界
 
+### 当前已验证状态（2026-12-08）
+
+- 文档 MCP 的 24 小时访问 Token 版本已上线；新签发和刷新换发使用最长 86,400 秒，refresh 仍为 30 天，历史 access token 不被追溯延长。
+- [GitHub Action 第 3 次运行](https://github.com/LinearGameAI/codex-lark/actions/runs/48008962321/attempts/3)的验证与 ARM 部署任务均成功。运行中的发布目录为 `docs-a2427639a02c357c80466913765a5bc2a2172aea-48008962321-3`，源码提交为 `a2427639a02c357c80466913765a5bc2a2172aea`；已独立核对进程 cwd、发行包 manifest、私有状态权限及公网入口。
+- 文档服务器 `i-024fa6ac639682ce6` 的加密 gp3 根卷 `vol-0875f5535b3718ca1` 已获批准由 8 GiB 在线扩至 20 GiB；根 ext4 文件系统约 18.33 GiB，部署后可用约 11.11 GiB。EFI 与 boot 分区保留，未重启整台实例、旧管理 MCP 或 Caddy。
+- 本次根分区曾达到 100%，SSM 命令失败且无执行输出；恢复空间后，SSM 检查命令已返回 `Success / 0`，无需重启 SSM 代理。`PingStatus=Online` 不能单独证明 Run Command 能执行。
+- 发布桶变量已配置，专用 OIDC 部署角色为 `arn:aws:iam::875891936489:role/simple-codex`，仅信任本仓库 immutable main subject。原有成员数据库、加密 key、登录状态、旧 release 和失败的 partial 目录均保留。
+- 修复期间新增的单用户临时 IAM 恢复组/策略、SSH 入站规则及临时加密快照均已清理；未删除或改写原有 IAM 策略。
+- 公网文档健康检查为 200，匿名文档访问为 401；旧管理 MCP 的认证行为保持不变。群机器人仍在另一台 `us-west-2` 实例，不受本次扩盘影响。
+
+### 前序发布与故障记录
+
 服务已部署到 `https://mcp.yoroll.io/lark/mcp`，并完成真实用户 OAuth、Wiki → docx 读取验证，以及真实 Chrome 的同意/拒绝与跨源回调回归。验证只读取有限片段，未修改文档；临时验证客户端的 MCP 授权已撤销。团队成员仍需在自己的 AI 客户端分别接入、登录，应用可用范围也必须包含这些成员。
 
 2026-12-08 已将写版本部署到原地址，发布目录为 `docs-20261208-write-v1`。本地自动化测试 142 项通过（常规入口跳过浏览器专项 1 项）、真实 Chrome 回归 7 项通过，类型检查与构建通过；线上 discovery 已公布 `docs:write`，健康检查与匿名 401 校验通过，旧管理 MCP 和 Caddy 主进程保持不变。
 
 真实用户已完成新增 OAuth，并用专门新建的测试文档完成“创建 → 追加 → 按 revision 修改文本块 → 回读”全链路验证，未修改现有业务文档、未记录正文。测试文档保留在该成员个人空间，标题含“MCP 写入功能验证（测试文档，可删除）”，可由本人删除；验证客户端已发起临时 grant 撤销，不作为任何成员的长期共享登录。
 
-同日追加 VS Code CIMD 兼容修复，最新发布目录为 `docs-20261208-cimd-vscode`。145 项常规测试、7 项真实 Chrome 测试、类型检查与构建通过；实例上验证官方 VS Code 元数据获取与校验成功，公网以该客户端 ID 请求 `docs:read docs:write` 返回读写同意页（200），不再因客户端额外声明 device-code 能力返回 `invalid_client`。这项探测不签发用户 grant；实际连接仍需成员本人完成 OAuth。
+同日追加 VS Code CIMD 兼容修复，当时发布目录为 `docs-20261208-cimd-vscode`。145 项常规测试、7 项真实 Chrome 测试、类型检查与构建通过；实例上验证官方 VS Code 元数据获取与校验成功，公网以该客户端 ID 请求 `docs:read docs:write` 返回读写同意页（200），不再因客户端额外声明 device-code 能力返回 `invalid_client`。这项探测不签发用户 grant；实际连接仍需成员本人完成 OAuth。
 
-MCP 访问 Token 从 1 小时调整为 24 小时的源码已完成，146 项常规测试、类型检查与构建通过。发布包已上传；部署请求遇到 SSM document-worker IPC 异常，后续管理命令也未能返回有效结果，因此**尚未核实线上 24 小时策略生效**。公网文档健康检查仍为 200；不因管理通道异常重启实例或清除成员授权。该调整不改变上游 Lark Token 或其他授权流程的期限，恢复管理通道后需核对实际发布目录并验证新签发及刷新换发的 `expires_in`。
+MCP 访问 Token 从 1 小时调整为 24 小时的源码已完成，146 项常规测试、类型检查与构建通过。发布包已上传；部署请求遇到 SSM document-worker IPC 异常，后续管理命令也未能返回有效结果，因此**当时尚未核实线上 24 小时策略生效**；后续恢复和成功发布结果见上方当前状态。公网文档健康检查仍为 200；不因管理通道异常重启实例或清除成员授权。该调整不改变上游 Lark Token 或其他授权流程的期限，恢复管理通道后需核对实际发布目录并验证新签发及刷新换发的 `expires_in`。
 
 现已提供本仓库的 push 触发 Action 配置，见下文[GitHub Actions 发布文档服务](#github-actions发布文档服务)。截至本次配置准备，仓库还没有专用的 AWS 部署角色变量；其他仓库的角色不信任 `codex-lark`，不得借用。Action 配置、触发和代码验证均不代表 24 小时策略已在线生效，仍须以实际部署任务的结果为准。
 
@@ -29,7 +41,7 @@ MCP 访问 Token 从 1 小时调整为 24 小时的源码已完成，146 项常�
 
 ## Token 生命周期
 
-24 小时版本部署后，新签发 MCP access token 的有效期为**最长 24 小时**，仍受其绑定 grant 的剩余有效期限制。MCP refresh token 保持 **30 天**；每次成功刷新先消费旧 refresh token，再轮换签发新的 access/refresh token，并把 grant 及新 refresh token 的到期时间设为该次刷新后 30 天。刷新仍只能保留或缩小原 scope，不增加文档权限。
+当前线上新签发 MCP access token 的有效期为**最长 24 小时**，仍受其绑定 grant 的剩余有效期限制。MCP refresh token 保持 **30 天**；每次成功刷新先消费旧 refresh token，再轮换签发新的 access/refresh token，并把 grant 及新 refresh token 的到期时间设为该次刷新后 30 天。刷新仍只能保留或缩小原 scope，不增加文档权限。
 
 此变更只作用于新签发的 Token，不迁移或改写已有记录：历史 access token 仍按原签发期限到期；有效客户端在正常刷新或重新 OAuth 后取得 24 小时 access token，不需要强制所有成员退出。撤销授权仍即时使其绑定 Token 失效，不因 access token 期限延长而延迟撤销。
 
