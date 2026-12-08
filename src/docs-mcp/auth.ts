@@ -15,6 +15,7 @@ import type { DocsStore } from './store.ts';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
+const ACCESS_TOKEN_TTL = 24 * HOUR;
 const MONTH = 30 * 24 * HOUR;
 const READ_SCOPE = 'docs:read';
 const WRITE_SCOPE = 'docs:write';
@@ -343,7 +344,7 @@ export class DocsOAuthProvider implements OAuthServerProvider {
   }
 
   private issue(grant: Grant, scopes: string[]): OAuthTokens {
-    const access = opaque(); const refresh = opaque(); const expiresAt = Math.min(Date.now() + HOUR, grant.expiresAt);
+    const access = opaque(); const refresh = opaque(); const expiresAt = Math.min(Date.now() + ACCESS_TOKEN_TTL, grant.expiresAt);
     const record: Token = { grantId: grant.id, clientId: grant.clientId, resource: grant.resource, scopes, expiresAt };
     this.store.set('access', access, record, expiresAt);
     this.store.set('refresh', refresh, { ...record, expiresAt: grant.expiresAt }, grant.expiresAt);

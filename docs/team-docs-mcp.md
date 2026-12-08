@@ -12,6 +12,8 @@
 
 同日追加 VS Code CIMD 兼容修复，最新发布目录为 `docs-20261208-cimd-vscode`。145 项常规测试、7 项真实 Chrome 测试、类型检查与构建通过；实例上验证官方 VS Code 元数据获取与校验成功，公网以该客户端 ID 请求 `docs:read docs:write` 返回读写同意页（200），不再因客户端额外声明 device-code 能力返回 `invalid_client`。这项探测不签发用户 grant；实际连接仍需成员本人完成 OAuth。
 
+MCP 访问 Token 从 1 小时调整为 24 小时的源码已完成，146 项常规测试、类型检查与构建通过。发布包已上传；部署请求遇到 SSM document-worker IPC 异常，后续管理命令也未能返回有效结果，因此**尚未核实线上 24 小时策略生效**。公网文档健康检查仍为 200；不因管理通道异常重启实例或清除成员授权。该调整不改变上游 Lark Token 或其他授权流程的期限，恢复管理通道后需核对实际发布目录并验证新签发及刷新换发的 `expires_in`。
+
 源码仓库现为 [LinearGameAI/codex-lark](https://github.com/LinearGameAI/codex-lark)，迁移保留历史及原公开可见性；原个人仓库链接由 GitHub 重定向。
 
 源码仍由本仓库维护，但文档服务是独立进程，不是 Lark 机器人内的共享管理员工具：
@@ -22,6 +24,14 @@
 - 原 Lark ↔ Codex 机器人仍在 `us-west-2` 的 `i-07f85f6a8ece79bd9`，本次不迁移、不重启该机器人。
 
 每次访问只使用当前成员授予该客户端的用户身份，由 Lark 实时检查其文档 ACL。默认与历史授权保持 `docs:read`；创建、编辑还需成员向该客户端明确授予 `docs:read docs:write`。不会回退为 bot App Token、管理员平台 Token 或其他成员身份；不跨人缓存文档正文，不共享个人 Token。
+
+## Token 生命周期
+
+24 小时版本部署后，新签发 MCP access token 的有效期为**最长 24 小时**，仍受其绑定 grant 的剩余有效期限制。MCP refresh token 保持 **30 天**；每次成功刷新先消费旧 refresh token，再轮换签发新的 access/refresh token，并把 grant 及新 refresh token 的到期时间设为该次刷新后 30 天。刷新仍只能保留或缩小原 scope，不增加文档权限。
+
+此变更只作用于新签发的 Token，不迁移或改写已有记录：历史 access token 仍按原签发期限到期；有效客户端在正常刷新或重新 OAuth 后取得 24 小时 access token，不需要强制所有成员退出。撤销授权仍即时使其绑定 Token 失效，不因 access token 期限延长而延迟撤销。
+
+上游 Lark access/refresh token 的有效期取其接口实际返回值，与本服务 MCP Token 分开维护；上游授权过期、被撤销或无法刷新时，仍须由成员重新 OAuth。本次不改变授权码、同意事务或 CIMD 元数据缓存等其他超时，尤其不能通过全局改动 `HOUR` 常量把原 1 小时 CIMD 缓存和 30 天 grant 一并延长。
 
 ## 成员如何使用
 

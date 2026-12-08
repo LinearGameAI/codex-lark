@@ -110,6 +110,28 @@ async function fixture(t: TestContext, bootstrap = false, loadMetadata?: (url: U
   return { config, store, lark, provider, request, register, consent, upstream, authorize, exchange };
 }
 
+test('MCP访问token在24小时到期，刷新轮换后仍为24小时且刷新期限保持30天', async t => {
+  const f = await fixture(t); const client = await f.register();
+  const now = Date.now(); const hour = 3_600_000; const day = 24 * hour;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const flow = await f.authorize(client);
+  const issued = await f.provider.exchangeAuthorizationCode(client, flow.code, flow.verifier, client.redirect_uris[0], f.config.resourceUrl);
+  assert.equal(issued.expires_in, 86_400);
+  assert.equal(f.store.get<{ expiresAt: number }>('refresh', issued.refresh_token!)!.expiresAt, now + 30 * day);
+  t.mock.timers.tick(2 * hour);
+  assert.equal((await f.provider.verifyAccessToken(issued.access_token)).clientId, client.client_id, '超过旧的一小时仍有效');
+  t.mock.timers.tick(22 * hour);
+  await assert.rejects(f.provider.verifyAccessToken(issued.access_token), /invalid|revoked/i);
+  const rotated = await f.provider.exchangeRefreshToken(client, issued.refresh_token!, undefined, f.config.resourceUrl);
+  assert.equal(rotated.expires_in, 86_400);
+  assert.notEqual(rotated.refresh_token, issued.refresh_token);
+  assert.equal(f.store.get('refresh', issued.refresh_token!), undefined);
+  assert.equal(f.store.get<{ expiresAt: number }>('refresh', rotated.refresh_token!)!.expiresAt, Date.now() + 30 * day);
+  assert.deepEqual((await f.provider.verifyAccessToken(rotated.access_token)).scopes, ['docs:read']);
+  t.mock.timers.tick(30 * day);
+  await assert.rejects(f.provider.exchangeRefreshToken(client, rotated.refresh_token!, undefined, f.config.resourceUrl), /invalid/i);
+});
+
 test('授权必须明确同意，转义客户端名，CSRF与浏览器cookie验证失败不消费合法请求', async t => {
   const f = await fixture(t); const client = await f.register(); const pending = await f.consent(client);
   assert.match(pending.html, /&lt;script&gt;/); assert.doesNotMatch(pending.html, /<script>/);
