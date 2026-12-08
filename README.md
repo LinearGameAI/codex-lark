@@ -2,7 +2,7 @@
 
 通过 Lark 私聊或群聊驱动 Codex 执行任务，使用 Lark 官方 Node SDK 的 WebSocket 长连接、Codex 官方 TypeScript SDK 和 AWS Secrets Manager。机器人消息事件不需要公网 HTTP 回调；文档 MCP 的 HTTPS/OAuth 入口独立部署。
 
-另提供独立运行的[团队文档只读 MCP 服务](./docs/team-docs-mcp.md)：各 AI 客户端通过成员自己的 Lark OAuth 读取其有权访问的文档，入口为 `https://mcp.yoroll.io/lark/mcp`，不共享个人 Token，也不覆盖原管理 MCP。
+另提供独立运行的[团队文档 MCP 服务](./docs/team-docs-mcp.md)：各 AI 客户端通过成员自己的 Lark OAuth 访问其有权使用的文档，入口为 `https://mcp.yoroll.io/lark/mcp`，不共享个人 Token，也不覆盖原管理 MCP。默认和历史授权保持只读；新增文档创建、纯文本追加及文本块修改能力须显式写授权，发布与验证状态见维护手册。
 
 **给同事接入使用：**[团队 Lark 文档 MCP 成员使用指南](./docs/mcp-user-guide.md)（含 Codex、Cursor、Claude 和 ChatGPT 的配置、授权与常见问题）。
 
@@ -131,4 +131,4 @@ npm run build
 
 官方文档：[Codex SDK](https://developers.openai.com/codex/sdk/)、[Codex ChatGPT 登录](https://developers.openai.com/codex/auth/)、[Lark Node SDK](https://github.com/larksuite/node-sdk)。
 
-团队多用户文档读取的独立服务见 [团队文档只读 MCP](./docs/team-docs-mcp.md)。
+团队多用户文档读写的独立服务见 [团队文档 MCP](./docs/team-docs-mcp.md)。

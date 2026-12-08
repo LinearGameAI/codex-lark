@@ -24,6 +24,6 @@ async function main() {
   };
   process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
   server.on('error', () => { clearInterval(cleanup); store.close(); process.exitCode = 1; console.error('文档 MCP 监听失败，请检查本机监听配置。'); });
-  server.listen(config.port, config.host, () => { console.log(`团队文档只读 MCP 已启动：${config.resourceUrl.href}；凭据和内容不写入日志。`); });
+  server.listen(config.port, config.host, () => { console.log(`团队文档 MCP 已启动：${config.resourceUrl.href}；默认只读，写入需单独授权；凭据和内容不写入日志。`); });
 }
 main().catch(() => { console.error('文档 MCP 启动失败，请核对应用凭据、加密密钥和团队授权配置。'); process.exitCode = 1; });

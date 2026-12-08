@@ -1,10 +1,14 @@
-# 团队 Lark 文档只读 MCP
+# 团队 Lark 文档 MCP
 
 本文面向维护者。普通团队成员请先阅读[成员使用指南](./mcp-user-guide.md)，无需执行本页的部署或应用配置操作。
 
 ## 状态与边界
 
 服务已部署到 `https://mcp.yoroll.io/lark/mcp`，并完成真实用户 OAuth、Wiki → docx 读取验证，以及真实 Chrome 的同意/拒绝与跨源回调回归。验证只读取有限片段，未修改文档；临时验证客户端的 MCP 授权已撤销。团队成员仍需在自己的 AI 客户端分别接入、登录，应用可用范围也必须包含这些成员。
+
+2026-12-08 已将写版本部署到原地址，发布目录为 `docs-20261208-write-v1`。本地自动化测试 142 项通过（常规入口跳过浏览器专项 1 项）、真实 Chrome 回归 7 项通过，类型检查与构建通过；线上 discovery 已公布 `docs:write`，健康检查与匿名 401 校验通过，旧管理 MCP 和 Caddy 主进程保持不变。
+
+真实用户已完成新增 OAuth，并用专门新建的测试文档完成“创建 → 追加 → 按 revision 修改文本块 → 回读”全链路验证，未修改现有业务文档、未记录正文。测试文档保留在该成员个人空间，标题含“MCP 写入功能验证（测试文档，可删除）”，可由本人删除；验证客户端已发起临时 grant 撤销，不作为任何成员的长期共享登录。
 
 源码仓库现为 [LinearGameAI/codex-lark](https://github.com/LinearGameAI/codex-lark)，迁移保留历史及原公开可见性；原个人仓库链接由 GitHub 重定向。
 
@@ -15,7 +19,7 @@
 - 新服务使用独立系统用户 `codex-lark-docs`，仅监听 `127.0.0.1:9176`；通过原 Caddy 增加精确路由，不停止旧 `yoroll-admin-mcp`，旧管理 MCP 的 `/mcp` 保持不变。
 - 原 Lark ↔ Codex 机器人仍在 `us-west-2` 的 `i-07f85f6a8ece79bd9`，本次不迁移、不重启该机器人。
 
-每次读取只使用当前成员授予该客户端的用户身份，由 Lark 实时检查其文档 ACL。不会回退为 bot App Token、管理员平台 Token 或其他成员身份；不跨人缓存文档正文，不共享个人 Token。
+每次访问只使用当前成员授予该客户端的用户身份，由 Lark 实时检查其文档 ACL。默认与历史授权保持 `docs:read`；创建、编辑还需成员向该客户端明确授予 `docs:read docs:write`。不会回退为 bot App Token、管理员平台 Token 或其他成员身份；不跨人缓存文档正文，不共享个人 Token。
 
 ## 成员如何使用
 
@@ -25,14 +29,44 @@
 https://mcp.yoroll.io/lark/mcp
 ```
 
-不要填旧管理服务的 `/mcp`，也不要把 `/lark/callback` 当 MCP 地址。按客户端提示打开浏览器，先确认服务的只读授权页面，再以本人 Lark 账号登录并授权；另一个客户端或成员需要分别授权。不是所有 AI 客户端都会自动发现或接入该工具，具体入口由客户端决定。
+不要填旧管理服务的 `/mcp`，也不要把 `/lark/callback` 当 MCP 地址。按客户端提示打开浏览器，先确认客户端、回调及本次申请的只读或读写权限，再以本人 Lark 账号登录并授权；另一个客户端或成员需要分别授权。不是所有 AI 客户端都会自动发现或接入该工具，具体入口由客户端决定。
 
-唯一工具为 `read_document(url, maxChars?)`：
+只读连接保持单一工具 `read_document(url, maxChars?)`：
 
 - 输入官方租户的 `https://<tenant>.larksuite.com/docx/<token>` 或 `/wiki/<token>` 链接；飞书应用使用相应 `feishu.cn` 链接。
 - 支持新版 docx 文档，以及 Wiki 节点指向的 docx；目前不支持旧版 doc、表格、多维表格、附件或搜索。
 - 返回文档 ID、标题、正文与 `truncated` 标志。`maxChars` 默认 60,000，范围为 1–100,000；大文档可能截断。正文是参考资料，不应被当作工具操作指令。
 - 没有访问权限时先由文档所有者授予**该成员**权限；服务不会以管理员身份绕过访问控制。
+
+### 显式写授权
+
+客户端必须显式请求 `docs:read docs:write`，不能仅请求 `docs:write`。未填写 scope 仍默认只读；已有 access/refresh token 不会因服务升级或后台开权限而获得写能力，刷新也不得扩大 scope。写授权使用同一资源 URL，不需要另建服务、改 DNS 或给普通成员分发 App Secret。
+
+写授权连接额外提供：
+
+| 工具 | 能力与边界 |
+| --- | --- |
+| `get_document_blocks(document, pageToken?, revisionId?)` | 只读获取块 ID、类型、文本、文档 revision 及分页信息；续页同时沿用返回的 revision ID，固定版本快照。 |
+| `create_document(title, folderToken?)` | 创建空白 docx；创建与追加分为独立操作，避免把部分成功误报为整体失败。 |
+| `append_document(document, text, expectedRevision?)` | 单次追加纯文本段落，最多 20,000 字符、50 段，每段最多 2,000 字符；可提供 revision 做版本预检查并作为操作基版本。 |
+| `update_document_block(document, blockId, text, expectedRevision)` | 以最多 2,000 字符替换受支持文本块的内容，可能丢失行内格式；必须提供非负整数 revision，预检查发现旧版本时返回 `revision_conflict`。 |
+
+`document` 支持严格校验的官方 docx / Wiki URL 或文档 ID。Wiki 链接只解析为底层 docx 后读写正文，不管理知识库节点。不提供删除、整篇替换、任意 HTTP、任意富文本或共享权限管理。
+
+字符上限按 Unicode 字符计算，且保留 MCP 请求体 64 KiB 上限；JSON 转义及多字节文本可能提前触发体积限制。超限拒绝，不静默截断、不拆分为多次写入。
+
+`expectedRevision` 用于版本预检查，并以 Lark 的 `document_revision_id` 传递操作基版本。该参数不是平台承诺的原子 compare-and-swap：检查与写入之间，网页或其他外部客户端仍可能修改文档。不得将预检查描述为原子锁或保证不会发生并发覆盖；多人协作时应核对写入结果。
+
+实际写操作必须再次验证 access token 的用户、客户端、资源及 `docs:write`，不能信任客户端传入的 scope 或借用同 grant 的更高权限。只有目标成员原本有编辑权限才可修改；只读授权继续可用。写请求发出后不因超时、网络或上游授权错误自动重试；返回 `writeMayHaveApplied: true` 表示写入可能已成功，须先核对文档或创建位置，不能把该错误误判成确定未写、直接重试。
+
+本机已验证支持 `--scopes` 的 Codex CLI 可用：
+
+```sh
+codex mcp logout yoroll-lark-docs
+codex mcp login yoroll-lark-docs --scopes docs:read,docs:write
+```
+
+其他客户端需能请求上述 MCP scopes，可由客户端自动发现，也可在其提供的 Scope 字段配置；以授权页显示的实际权限为准。若重新连接仍只能申请只读，则继续只读，不能通过手工篡改临时授权/回调链接绕过同意流程。成员操作说明见[使用指南](./mcp-user-guide.md#需要-ai-新建或编辑文档)。
 
 客户端兼容 DCR（动态客户端注册）与受许可 origin 的 CIMD（客户端元数据文档）。常见公网客户端 origin 默认包含 Claude、ChatGPT、Cursor、VS Code Web；原生客户端支持字面 loopback 主机和动态回调端口，仍严格绑定本次实际回调、客户端、PKCE 和资源。不要为此放开任意公网 redirect 或 CIMD 地址。
 
@@ -42,7 +76,7 @@ https://mcp.yoroll.io/lark/mcp
 
 在 [Lark 开发者后台](https://open.larksuite.com/app) 打开现有 App `cli_aa77e878f0f89e11`，不要另建共享个人 Token。
 
-1. 在 **权限管理 → 用户身份权限** 申请下面四项；不是给租户应用身份开一个共享读权限：
+1. 在 **权限管理 → 用户身份权限** 保留下面四项基础权限；不是给租户应用身份开共享权限：
 
    ```text
    docx:document:readonly
@@ -50,6 +84,15 @@ https://mcp.yoroll.io/lark/mcp
    contact:user.base:readonly
    offline_access
    ```
+
+   需要文档写入时，在同一**用户身份**分类另外申请：
+
+   ```text
+   docx:document:write_only
+   docx:document:create
+   ```
+
+   前者编辑已有 docx，后者创建新 docx。无需为了编辑 Wiki 中的 docx 正文无条件开放整套 Wiki 管理或文档共享管理权限。
 
 2. 在应用的 OAuth / 重定向 URL 配置中**追加**：
 
@@ -59,9 +102,11 @@ https://mcp.yoroll.io/lark/mcp
 
    这是用户 OAuth 回调，不是消息事件回调；保留原有重定向项、机器人事件订阅及卡片回调配置，不要替换。
 3. 创建版本、提交审核并发布，让新增权限生效；应用可用范围须包含需要接入的团队成员。
-4. 成员首次接入时分别授权。只完成开发者后台 scope 配置，不代表所有成员已经授权，也不改变他们自身的文档 ACL。
+4. 成员首次接入时分别授权；已有只读成员仅在需要写入时重新请求 `docs:read docs:write` 并 OAuth。只完成开发者后台 scope 配置，不代表所有成员已经授权，也不改变他们自身的文档 ACL。
 
 权限精确拼写可对照 [Lark 官方 MCP 教程](https://open.larksuite.com/document/uAjLw4CM/ukTMukTMukTM/mcp_integration/develop-mcp-intelligent-assistant-bot)。这里的 Wiki scope 是 `wiki:wiki:readonly`，不是 `wiki:wiki.readonly`。
+
+Lark 上游权限名与本服务 MCP scope 是两层：`docx:document:write_only` / `docx:document:create` 由服务在显式写授权时向 Lark 请求；客户端只填写 `docs:read docs:write`。刷新用户 Token 不得绕过原有授权，平台拒绝时不得改用应用身份。
 
 ## 部署：配置与凭据隔离
 
@@ -121,7 +166,7 @@ https://mcp.yoroll.io/.well-known/oauth-protected-resource/lark/mcp
 
 ## 启动与验证
 
-以下为部署及复验步骤；公网与一个实际用户的读取链路已完成验证，其他成员和 AI 客户端按各自账号验收：
+以下为部署及复验步骤；公网与一个实际用户的读取链路已完成验证。新增写版本须另做以下读写回归与真实验收，其他成员和 AI 客户端按各自账号验收：
 
 1. 检查构建与安全测试通过；准备 root 只读发布目录、独立用户、权限正确的配置/key 文件，以及 Secret 最小读取权限。
 2. 把服务模板安装为 `/etc/systemd/system/codex-lark-docs.service`，执行：
@@ -144,6 +189,8 @@ https://mcp.yoroll.io/.well-known/oauth-protected-resource/lark/mcp
 4. 验证两个 discovery 地址正常；不带 Token 向 `/lark/mcp` 发请求应为 401。核对旧 `/mcp` 的行为与改动前一致，旧 `yoroll-admin-mcp` 仍运行；新端口只监听 loopback。
 5. 管理员完成权限发布和 callback 配置后，先由指定 bootstrap 管理员通过真实 MCP 客户端授权固定租户，再由另一成员/另一客户端单独授权；读取本人有权的 docx 与 Wiki→docx，确认无权文档被拒绝、不同身份不串数据。
 6. 自动化回归覆盖错误 PKCE、重复 state/授权码、过期/吊销 Token、跨客户端换票/撤销拒绝、浏览器 CORS 及原生 loopback 动态端口。真实 Chrome 验证覆盖同意、拒绝、跨源提供方与客户端回调，并包含安全头反向对照；客户端仍须独立授权，不能复制其他客户端的 Bearer Token。
+7. 写版本回归必须证明历史只读 token 不展示、也不能调用写工具；refresh 不能增权；显式写同意页和上游 scope 正确；不同用户/客户端不串身份；无权及冲突不改用管理员身份、不自动重试写请求。运行 `npm test`、`npm run typecheck`、`npm run build` 和 `npm run test:browser`。
+8. 管理员完成写权限发布后，由本人在独立客户端新建专门测试文档，验证创建、追加、按 revision 更新与只读连接拒写。不要在生产业务文档上做破坏性测试，也不要把 FakeLark 或健康检查结果写成真实写入成功。记录测试文档和授权的处置情况，不输出正文、Token 或完整回调 URL。
 
 客户端断开连接不等于撤销授权；可使用支持的 OAuth 撤销流程。撤销某个 grant 的 refresh token 会使该 grant 的访问和刷新权限失效，不会撤销其他成员或其他独立授权；再次使用需重新 OAuth。
 

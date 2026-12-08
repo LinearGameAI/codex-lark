@@ -22,10 +22,11 @@ class LocalBrowserLark implements DocsLarkClient {
   authorizationCalls = 0;
   exchangeCalls = 0;
   identityCalls = 0;
+  authorizationScopes: (string[] | undefined)[] = [];
   private origin: string;
   constructor(origin: string) { this.origin = origin; }
-  authorizationUrl(state: string, codeChallenge: string) {
-    this.authorizationCalls++;
+  authorizationUrl(state: string, codeChallenge: string, scopes?: string[]) {
+    this.authorizationCalls++; this.authorizationScopes.push(scopes);
     return `${this.origin}/authorize?${new URLSearchParams({ state, code_challenge: codeChallenge })}`;
   }
   async exchangeCode(code: string, verifier: string): Promise<LarkTokens> {
@@ -38,6 +39,10 @@ class LocalBrowserLark implements DocsLarkClient {
     this.identityCalls++;
     return { openId: 'ou_local_browser', tenantKey: 'local-test-team' };
   }
+  async createDocument(): Promise<never> { throw new Error('Browser fixture must not create documents'); }
+  async getDocumentBlocks(): Promise<never> { throw new Error('Browser fixture must not read blocks'); }
+  async appendDocument(): Promise<never> { throw new Error('Browser fixture must not append documents'); }
+  async updateDocumentBlock(): Promise<never> { throw new Error('Browser fixture must not update blocks'); }
   async readDocument(): Promise<DocumentResult> { throw new Error('Browser fixture must not read documents'); }
 }
 
@@ -201,7 +206,50 @@ browserTest('真实Chrome OAuth回归：同源Origin、跨源meta导航、伪造
     assert.ok(result.searchParams.get('code'));
     assert.equal(result.searchParams.get('state'), 'local-browser-state');
     assert.equal(lark.authorizationCalls, 1); assert.equal(lark.exchangeCalls, 1); assert.equal(lark.identityCalls, 1);
+    assert.deepEqual(lark.authorizationScopes.at(-1), ['docs:read']);
     assert.equal(callbackMethod, 'GET'); assert.equal(consentOrigins.at(-1), origin);
+    await page.close();
+  });
+
+  await t.test('真实读写拒绝清楚展示写能力且不进入上游，不把同意页误标为只读', async () => {
+    const page = await context.newPage();
+    const writeParams = new URLSearchParams(params); writeParams.set('scope', 'docs:read docs:write');
+    const shown = await page.goto(`${origin}/authorize?${writeParams}`);
+    assert.equal(shown?.status(), 200); assert.equal(shown?.headers()['referrer-policy'], 'same-origin');
+    assert.equal(await page.title(), '团队文档读写授权');
+    assert.match(await page.locator('h1').innerText(), /新建和修改/);
+    assert.match(await page.locator('body').innerText(), /docs:write（新建文档、追加和修改内容）/);
+    const post = page.waitForResponse(response => response.url() === `${origin}/consent` && response.request().method() === 'POST');
+    const callback = page.waitForURL(url => url.origin === callbackOrigin && url.pathname === '/client/callback');
+    await page.getByRole('button', { name: '拒绝', exact: true }).click();
+    assert.equal((await post).status(), 200); await callback;
+    assert.equal(new URL(page.url()).searchParams.get('error'), 'access_denied');
+    assert.equal(consentOrigins.at(-1), origin); assert.equal(callbackMethod, 'GET');
+    assert.equal(lark.authorizationCalls, 1); assert.equal(lark.exchangeCalls, 1);
+    await page.close();
+  });
+
+  await t.test('真实读写同意跨源回调和换票只授予显式请求scope，不破坏Origin和CSP', async () => {
+    const page = await context.newPage();
+    const writeParams = new URLSearchParams(params); writeParams.set('scope', 'docs:read docs:write');
+    const shown = await page.goto(`${origin}/authorize?${writeParams}`);
+    assert.equal(shown?.headers()['referrer-policy'], 'same-origin');
+    assert.match(shown?.headers()['content-security-policy'] ?? '', /form-action 'self'(?:;|$)/);
+    const post = page.waitForResponse(response => response.url() === `${origin}/consent` && response.request().method() === 'POST');
+    const callback = page.waitForURL(url => url.origin === callbackOrigin && url.pathname === '/client/callback');
+    await page.getByRole('button', { name: '同意并登录飞书', exact: true }).click();
+    const transition = await post;
+    assert.equal(transition.status(), 200); assert.equal(transition.headers()['referrer-policy'], 'no-referrer');
+    assert.match(transition.headers()['content-security-policy'] ?? '', /form-action 'self'(?:;|$)/);
+    await callback; const code = new URL(page.url()).searchParams.get('code'); assert.ok(code);
+    assert.deepEqual(lark.authorizationScopes.at(-1), ['docs:read', 'docs:write']);
+    const tokens = await context.request.post(`${origin}/token`, { form: { grant_type: 'authorization_code', client_id: client.client_id,
+      code, code_verifier: 'v'.repeat(43), redirect_uri: client.redirect_uris[0]!, resource: config.resourceUrl.href } });
+    assert.equal(tokens.status(), 200);
+    const body = await tokens.json(); assert.equal(body.scope, 'docs:read docs:write');
+    assert.doesNotMatch(JSON.stringify(body), /local-fake-user-access|local-fake-user-refresh/);
+    assert.equal(consentOrigins.at(-1), origin); assert.equal(callbackMethod, 'GET');
+    assert.equal(lark.authorizationCalls, 2); assert.equal(lark.exchangeCalls, 2); assert.equal(lark.identityCalls, 2);
     await page.close();
   });
 });

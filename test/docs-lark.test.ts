@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_DOCS_SCOPES, DocsUpstreamError, LarkDocsClient } from '../src/docs-mcp/lark.ts';
+import { DEFAULT_DOCS_SCOPES, WRITE_DOCS_SCOPES, DocsUpstreamError, LarkDocsClient } from '../src/docs-mcp/lark.ts';
 import type { LarkTokens } from '../src/docs-mcp/types.ts';
 
 const now = 1_800_000_000_000;
@@ -43,6 +43,23 @@ test('授权链接使用所属平台官方Accounts域名、PKCE S256和最小只
     assert.equal(url.toString().includes('app-secret'), false);
   }
   assert.throws(() => new LarkDocsClient({ appId: 'app', appSecret: 'secret', domain: 'lark', redirectUri: 'https://mcp.yoroll.io/lark/callback', scopes: ['docx:document'] }), kind('invalid_request'));
+});
+
+test('仅显式docs:write申请精确用户写scope，默认和只读授权永不扩大', () => {
+  const { client } = fixture([]);
+  assert.equal(new URL(client.authorizationUrl('state', challenge, ['docs:read'])).searchParams.get('scope'), DEFAULT_DOCS_SCOPES.join(' '));
+  assert.equal(new URL(client.authorizationUrl('state', challenge, ['docs:read', 'docs:write'])).searchParams.get('scope'), [...DEFAULT_DOCS_SCOPES, ...WRITE_DOCS_SCOPES].join(' '));
+  assert.throws(() => client.authorizationUrl('state', challenge, ['drive:drive']), kind('invalid_request'));
+});
+
+test('token响应scope记录用于授权校验；不擅自给未返回scope的token添加权限', async () => {
+  const explicit = fixture([json({ code: 0, access_token: 'access', expires_in: 3600,
+    scope: 'docx:document:readonly docx:document:write_only docx:document:create' })]);
+  assert.deepEqual((await explicit.client.exchangeCode('code', verifier)).scopes, ['docx:document:readonly', 'docx:document:write_only', 'docx:document:create']);
+  const missing = fixture([json({ code: 0, access_token: 'access', expires_in: 3600 })]);
+  assert.equal((await missing.client.exchangeCode('code', verifier)).scopes, undefined);
+  const invalid = fixture([json({ code: 0, access_token: 'access', expires_in: 3600, scope: ['docx:document:create'] })]);
+  await assert.rejects(invalid.client.exchangeCode('code', verifier), kind('upstream'));
 });
 
 test('OAuth v2交换准确提交client和PKCE信息，兼容顶层及data envelope token响应', async () => {
@@ -222,4 +239,165 @@ test('正文默认60000、最多100000字符并保持Unicode安全，截断附�
     await assert.rejects(invalid.client.readDocument(token, { url: 'https://acme.larksuite.com/docx/Document123', maxChars }), kind('invalid_request'));
     assert.equal(invalid.calls.length, 0);
   }
+});
+
+const metadata = (revisionId = 5) => json({ code: 0, data: { document: { document_id: 'Document123', title: '测试文档', revision_id: revisionId } } });
+const textBlock = (blockId = 'Block123', type = 2, key = 'text', content = '原文') => ({ block_id: blockId, block_type: type, [key]: { elements: [{ text_run: { content } }] } });
+
+test('创建只建空文档，准确读取官方document/revision_id响应并只发送当前用户token', async () => {
+  const { client, calls } = fixture([json({ code: 0, data: { document: { document_id: 'Created123', title: '新文档', revision_id: 1 } } })]);
+  assert.deepEqual(await client.createDocument(token, { title: '新文档', folderToken: 'Folder123' }), { documentId: 'Created123', title: '新文档', revisionId: 1 });
+  assert.equal(calls.length, 1); assert.equal(calls[0]!.url, 'https://open.larksuite.com/open-apis/docx/v1/documents');
+  assert.equal(calls[0]!.init.method, 'POST'); assert.equal(calls[0]!.init.redirect, 'error');
+  assert.equal(new Headers(calls[0]!.init.headers).get('authorization'), 'Bearer user-A-access');
+  assert.deepEqual(JSON.parse(String(calls[0]!.init.body)), { title: '新文档', folder_token: 'Folder123' });
+});
+
+test('块读取固定revision分页，不泄露多余SDK字段，标记不完整纯文本', async () => {
+  const rich = { block_id: 'RichBlock', block_type: 2, text: { elements: [
+    { text_run: { content: '原文' } }, { mention_user: { user_id: 'sensitive-user' } },
+  ] } };
+  const { client, calls } = fixture([
+    metadata(5), json({ code: 0, data: { items: [textBlock(), rich, { block_id: 'Image123', block_type: 27, image: { token: 'sensitive-media-token' } }], has_more: true, page_token: 'next/opaque+token=' } }),
+    json({ code: 0, data: { items: [textBlock('Heading123', 3, 'heading1', '标题')], has_more: false } }),
+  ]);
+  const first = await client.getDocumentBlocks(token, { document: 'https://acme.larksuite.com/docx/Document123' });
+  assert.deepEqual(first, { documentId: 'Document123', revisionId: 5, items: [
+    { blockId: 'Block123', blockType: 2, text: '原文', textComplete: true },
+    { blockId: 'RichBlock', blockType: 2, text: '原文[非纯文本元素]', textComplete: false },
+    { blockId: 'Image123', blockType: 27 },
+  ], hasMore: true, pageToken: 'next/opaque+token=' });
+  const second = await client.getDocumentBlocks(token, { document: 'Document123', pageToken: first.pageToken, revisionId: first.revisionId });
+  assert.equal(second.revisionId, 5); assert.equal(second.items[0]!.text, '标题'); assert.equal(second.hasMore, false);
+  const secondUrl = new URL(calls[2]!.url);
+  assert.equal(secondUrl.searchParams.get('document_revision_id'), '5'); assert.equal(secondUrl.searchParams.get('page_token'), 'next/opaque+token=');
+  assert.doesNotMatch(JSON.stringify(first), /sensitive-user|sensitive-media-token/);
+});
+
+test('追加Wiki先解析docx，保留空行和Unicode，单POST追加所有paragraph且不重试', async () => {
+  const { client, calls } = fixture([
+    json({ code: 0, data: { node: { obj_type: 'docx', obj_token: 'Document123' } } }),
+    metadata(8),
+    json({ code: 0, data: { children: [textBlock('A'), textBlock('B'), textBlock('C')], document_revision_id: 9, client_token: 'opaque-operation' } }),
+  ], 'feishu');
+  assert.deepEqual(await client.appendDocument(token, { document: 'https://acme.feishu.cn/wiki/Wiki123', text: '第一行😀\r\n\r\n最后一行', expectedRevision: 8 }), { documentId: 'Document123', revisionId: 9, blockIds: ['A', 'B', 'C'] });
+  assert.equal(calls.length, 3); assert.equal(calls[0]!.init.method, 'GET'); assert.equal(calls[2]!.init.method, 'POST');
+  assert.equal(calls[2]!.url, 'https://open.feishu.cn/open-apis/docx/v1/documents/Document123/blocks/Document123/children?document_revision_id=8');
+  assert.deepEqual(JSON.parse(String(calls[2]!.init.body)), { children: ['第一行😀', '', '最后一行'].map(content => ({ block_type: 2, text: { elements: [{ text_run: { content } }] } })), index: -1 });
+  assert.ok(calls.every(call => new Headers(call.init.headers).get('authorization') === 'Bearer user-A-access'));
+});
+
+test('文本块更新使用明确版本和目标块，仅读取当前调用者的固定源资源后单次PATCH', async () => {
+  const { client, calls } = fixture([
+    metadata(5), json({ code: 0, data: { block: textBlock('Heading123', 3, 'heading1', '旧标题') } }),
+    json({ code: 0, data: { block: textBlock('Heading123', 3, 'heading1', '新标题'), document_revision_id: 6 } }),
+  ]);
+  assert.deepEqual(await client.updateDocumentBlock({ ...token, accessToken: 'user-B-access' }, { document: 'Document123', blockId: 'Heading123', text: '新标题', expectedRevision: 5 }), { documentId: 'Document123', revisionId: 6, blockId: 'Heading123' });
+  assert.deepEqual(calls.map(call => call.init.method), ['GET', 'GET', 'PATCH']);
+  assert.ok(calls.every(call => new Headers(call.init.headers).get('authorization') === 'Bearer user-B-access'));
+  assert.equal(calls[2]!.url, 'https://open.larksuite.com/open-apis/docx/v1/documents/Document123/blocks/Heading123?document_revision_id=5');
+  assert.deepEqual(JSON.parse(String(calls[2]!.init.body)), { update_text_elements: { elements: [{ text_run: { content: '新标题' } }] } });
+});
+
+test('版本预检查不匹配、容器块及含mention的块不会触发PATCH', async () => {
+  const conflict = fixture([metadata(6)]);
+  await assert.rejects(conflict.client.updateDocumentBlock(token, { document: 'Document123', blockId: 'Block123', text: '替换', expectedRevision: 5 }), kind('revision_conflict'));
+  assert.equal(conflict.calls.length, 1);
+  const appendConflict = fixture([metadata(6)]);
+  await assert.rejects(appendConflict.client.appendDocument(token, { document: 'Document123', text: '追加', expectedRevision: 5 }), kind('revision_conflict'));
+  assert.equal(appendConflict.calls.length, 1); assert.equal(appendConflict.calls[0]!.init.method, 'GET');
+  for (const block of [
+    { block_id: 'Block123', block_type: 1, page: { elements: [] } },
+    { block_id: 'Block123', block_type: 27, image: { token: 'media' } },
+    { block_id: 'Block123', block_type: 31, table: {} },
+    { block_id: 'Block123', block_type: 2, text: { elements: [{ mention_user: { user_id: 'ou_other' } }] } },
+  ]) {
+    const invalid = fixture([metadata(), json({ code: 0, data: { block } })]);
+    await assert.rejects(invalid.client.updateDocumentBlock(token, { document: 'Document123', blockId: 'Block123', text: '替换', expectedRevision: 5 }), kind('unsupported_block'));
+    assert.ok(invalid.calls.every(call => call.init.method === 'GET'));
+  }
+});
+
+test('写入参数先整体校验，拒绝任意HTTP、越界文本、路径块ID和无版本编辑，零网络副作用', async () => {
+  const { client, calls } = fixture([]);
+  for (const text of ['', '😀'.repeat(2001), Array.from({ length: 51 }, () => 'x').join('\n'), Array.from({ length: 11 }, () => 'x'.repeat(2000)).join('\n'), '文\u0000本']) {
+    await assert.rejects(client.appendDocument(token, { document: 'Document123', text }), kind('invalid_request'));
+  }
+  for (const document of ['../../auth', 'http://169.254.169.254/latest/meta-data/', 'https://evil.example/docx/Document123']) {
+    await assert.rejects(client.appendDocument(token, { document, text: 'x' }), kind('invalid_request'));
+    await assert.rejects(client.getDocumentBlocks(token, { document }), kind('invalid_request'));
+  }
+  for (const expectedRevision of [-1, NaN, 1.5, undefined]) {
+    await assert.rejects(client.updateDocumentBlock(token, { document: 'Document123', blockId: 'Block123', text: 'x', expectedRevision: expectedRevision as number }), kind('invalid_request'));
+  }
+  await assert.rejects(client.updateDocumentBlock(token, { document: 'Document123', blockId: '../../auth', text: 'x', expectedRevision: 1 }), kind('invalid_request'));
+  await assert.rejects(client.updateDocumentBlock(token, { document: 'Document123', blockId: 'Document123', text: 'x', expectedRevision: 1 }), kind('unsupported_block'));
+  for (const input of [{ title: '' }, { title: 'x\nY' }, { title: '😀'.repeat(801) }, { title: 'X', folderToken: '../folder' }]) {
+    await assert.rejects(client.createDocument(token, input), kind('invalid_request'));
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('写入403/401、版本冲突及传输失败均只提交一次，不回退应用Token不重发正文', async () => {
+  for (const [status, body, expected] of [[403, { code: 1770032, msg: 'upstream-secret' }, 'forbidden'], [401, { code: 99991668 }, 'unauthorized'], [409, { code: 1 }, 'revision_conflict'], [500, { code: 1771001 }, 'upstream']] as const) {
+    const { client, calls } = fixture([json(body, status)]);
+    await assert.rejects(client.appendDocument(token, { document: 'Document123', text: '不可重复发送的正文' }), kind(expected));
+    assert.equal(calls.length, 1); assert.equal(calls[0]!.init.method, 'POST');
+    assert.equal(new Headers(calls[0]!.init.headers).get('authorization'), 'Bearer user-A-access');
+  }
+  let count = 0;
+  const client = new LarkDocsClient({ appId: 'app', appSecret: 'secret', domain: 'lark', redirectUri: 'https://docs.example/lark/callback', fetch: async () => { count++; throw new Error('upstream-secret user-A-access'); } });
+  await assert.rejects(client.createDocument(token, { title: '不可重复创建' }), kind('upstream'));
+  assert.equal(count, 1);
+});
+
+test('写入超时、响应异常与成功后畸形schema均标记结果可能已提交且不自动重试', async t => {
+  for (const response of [
+    json({ code: 0, data: 'unexpected' }),
+    json({ code: 0, data: { document: { document_id: 'Created123', title: '新文档' } } }),
+    json({ code: 1771001 }, 500),
+  ]) {
+    const { client, calls } = fixture([response]);
+    await assert.rejects(client.createDocument(token, { title: '新文档' }), error => error instanceof DocsUpstreamError && error.writeMayHaveApplied);
+    assert.equal(calls.length, 1);
+  }
+  for (const [status, body] of [[403, { code: 1770032 }], [401, { code: 99991668 }]] as const) {
+    const { client } = fixture([json(body, status)]);
+    await assert.rejects(client.createDocument(token, { title: '新文档' }), error => error instanceof DocsUpstreamError && !error.writeMayHaveApplied);
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let requests = 0;
+  const client = new LarkDocsClient({ appId: 'app', appSecret: 'secret', domain: 'lark', redirectUri: 'https://docs.example/lark/callback', fetch: async (_url, init) => {
+    requests++;
+    return new Promise((_resolve, reject) => init!.signal!.addEventListener('abort', () => reject(new Error('secret'))));
+  } });
+  const checked = assert.rejects(client.createDocument(token, { title: '新文档' }), error => error instanceof DocsUpstreamError && error.kind === 'timeout' && error.writeMayHaveApplied);
+  t.mock.timers.tick(15_000); await checked; assert.equal(requests, 1);
+});
+
+test('同文档跨用户修改在本进程串行，前一提交后后一旧版本请求在预检失败', async () => {
+  const calls: Array<{ method: string; token: string | null }> = [];
+  let revisionId = 5; let release!: () => void; let entered!: () => void;
+  const gated = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const fetcher: typeof fetch = async (input, init) => {
+    const method = String(init!.method);
+    calls.push({ method, token: new Headers(init!.headers).get('authorization') });
+    if (method === 'PATCH') {
+      entered(); await gate; revisionId++;
+      return json({ code: 0, data: { block: textBlock(), document_revision_id: revisionId } });
+    }
+    if (String(input).includes('/blocks/')) return json({ code: 0, data: { block: textBlock() } });
+    return metadata(revisionId);
+  };
+  const client = new LarkDocsClient({ appId: 'app', appSecret: 'secret', domain: 'lark', redirectUri: 'https://docs.example/lark/callback', fetch: fetcher });
+  const first = client.updateDocumentBlock(token, { document: 'Document123', blockId: 'Block123', text: 'A', expectedRevision: 5 });
+  await gated;
+  const second = client.updateDocumentBlock({ ...token, accessToken: 'user-B-access' }, { document: 'Document123', blockId: 'Block123', text: 'B', expectedRevision: 5 });
+  const checked = assert.rejects(second, kind('revision_conflict'));
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(calls.length, 3, '后一请求不可抢在前一修改完成前做版本预检');
+  release(); await first; await checked;
+  assert.deepEqual(calls.map(call => call.method), ['GET', 'GET', 'PATCH', 'GET']);
+  assert.equal(calls[3]!.token, 'Bearer user-B-access');
 });

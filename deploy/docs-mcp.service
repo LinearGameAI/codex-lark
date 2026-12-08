@@ -1,5 +1,5 @@
 [Unit]
-Description=Team Lark documents read-only MCP
+Description=Team Lark documents MCP
 Wants=network-online.target
 After=network-online.target
 

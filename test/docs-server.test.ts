@@ -21,7 +21,9 @@ const challenge = createHash('sha256').update(verifier).digest('base64url');
 
 class StubLark implements DocsLarkClient {
   readonly reads: { token: string; url: string }[] = [];
+  readonly operations: { token: string; operation: string; input: unknown }[] = [];
   refreshCalls = 0;
+  writeError: 'unauthorized' | 'timeout' | undefined;
   readonly forbidden = new Set<string>();
   readGate: (() => Promise<void>) | undefined;
   authorizationUrl(state: string, codeChallenge: string) {
@@ -44,6 +46,27 @@ class StubLark implements DocsLarkClient {
     if (this.forbidden.has(user)) throw new DocsUpstreamError('forbidden', 1770032);
     await this.readGate?.();
     return { documentId: 'Document123', type: 'docx' as const, title: `title:${user}`, content: `document:${user}`, truncated: false };
+  }
+  private operation(tokens: LarkTokens, operation: string, input: unknown) {
+    this.operations.push({ token: tokens.accessToken, operation, input });
+    if (this.forbidden.has(tokens.accessToken.split(':')[1]!)) throw new DocsUpstreamError('forbidden');
+    if (this.writeError && operation !== 'blocks') throw new DocsUpstreamError(this.writeError, undefined, this.writeError === 'timeout');
+  }
+  async createDocument(tokens: LarkTokens, input: { title: string; folderToken?: string }) {
+    this.operation(tokens, 'create', input);
+    return { documentId: 'NewDocument123', title: input.title, revisionId: 1 };
+  }
+  async getDocumentBlocks(tokens: LarkTokens, input: { document: string; pageToken?: string; revisionId?: number }) {
+    this.operation(tokens, 'blocks', input);
+    return { documentId: 'Document123', revisionId: 2, items: [{ blockId: 'Block123', blockType: 2, text: 'existing' }], hasMore: false };
+  }
+  async appendDocument(tokens: LarkTokens, input: { document: string; text: string; expectedRevision?: number }) {
+    this.operation(tokens, 'append', input);
+    return { documentId: 'Document123', revisionId: 3, blockIds: ['Block456'] };
+  }
+  async updateDocumentBlock(tokens: LarkTokens, input: { document: string; blockId: string; text: string; expectedRevision: number }) {
+    this.operation(tokens, 'update', input);
+    return { documentId: 'Document123', revisionId: 3, blockId: input.blockId };
   }
 }
 
@@ -107,13 +130,13 @@ async function fixture(t: TestContext) {
     if (!headers.has('Host')) headers.set('Host', 'mcp.yoroll.io');
     return httpFetch(base + path, { ...init, headers, redirect: 'manual' });
   };
-  async function authorize(user = 'alice', name = 'Integration client', callbackOrigin?: string) {
+  async function authorize(user = 'alice', name = 'Integration client', callbackOrigin?: string, scope = 'docs:read') {
     const registered = await request('/register', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ client_name: name, redirect_uris: ['https://client.example/callback'], token_endpoint_auth_method: 'none' }) });
     assert.equal(registered.status, 201);
     const client = await registered.json() as OAuthClientInformationFull;
     const params = new URLSearchParams({ client_id: client.client_id, redirect_uri: client.redirect_uris[0]!, response_type: 'code',
-      code_challenge_method: 'S256', code_challenge: challenge, scope: 'docs:read', state: `client-state-${user}`, resource: RESOURCE });
+      code_challenge_method: 'S256', code_challenge: challenge, scope, state: `client-state-${user}`, resource: RESOURCE });
     const consent = await request(`/authorize?${params}`);
     assert.equal(consent.status, 200);
     assert.equal(consent.headers.get('referrer-policy'), 'same-origin', '真实HTML表单必须保留同源Origin；no-referrer会产生Origin:null');
@@ -165,7 +188,7 @@ test('未授权MCP返回401和资源路径发现挑战，公开元数据正确�
   assert.equal(resource.status, 200);
   const body = await resource.json();
   assert.equal(body.resource, RESOURCE); assert.deepEqual(body.authorization_servers, [`${PUBLIC_ORIGIN}/`]);
-  assert.deepEqual(body.scopes_supported, ['docs:read']);
+  assert.deepEqual(body.scopes_supported, ['docs:read', 'docs:write']);
   const metadata = await (await f.request('/.well-known/oauth-authorization-server')).json();
   assert.equal(metadata.issuer, `${PUBLIC_ORIGIN}/`);
   assert.equal(metadata.authorization_endpoint, `${PUBLIC_ORIGIN}/authorize`);
@@ -189,6 +212,93 @@ test('真实SDK完成initialize/tools-list，唯一工具为带只读注解的re
   assert.equal(missing.isError, true);
   assert.match(JSON.stringify(missing.content), /not found|unknown|not registered/i);
   assert.equal(f.lark.reads.length, 0);
+});
+
+test('旧只读授权不能列出或直接调用写工具，现有读取继续有效', async t => {
+  const f = await fixture(t); const { tokens } = await f.authorize(); const client = await f.connect(tokens);
+  for (const name of ['create_document', 'get_document_blocks', 'append_document', 'update_document_block']) {
+    const result = await client.callTool({ name, arguments: {
+      title: 'not allowed', document: 'Document123', blockId: 'Block123', text: 'not allowed', expectedRevision: 2,
+    } });
+    assert.equal(result.isError, true);
+  }
+  assert.equal(f.lark.operations.length, 0);
+  assert.equal((await client.callTool({ name: 'read_document', arguments: { url: 'https://team.larksuite.com/docx/Document123' } })).isError, undefined);
+});
+
+test('显式写授权暴露有限写工具且SDK调用全部绑定各自用户', async t => {
+  const f = await fixture(t);
+  const [a, b] = await Promise.all([
+    f.authorize('alice', 'Writer A', undefined, 'docs:read docs:write'),
+    f.authorize('bob', 'Writer B', undefined, 'docs:read docs:write'),
+  ]);
+  const [clientA, clientB] = await Promise.all([f.connect(a.tokens), f.connect(b.tokens)]);
+  const listed = await clientA.listTools();
+  assert.deepEqual(listed.tools.map(tool => tool.name), ['read_document', 'get_document_blocks', 'create_document', 'append_document', 'update_document_block']);
+  for (const name of ['create_document', 'append_document', 'update_document_block']) {
+    const tool = listed.tools.find(tool => tool.name === name)!;
+    assert.equal(tool.annotations?.readOnlyHint, false);
+    assert.equal(tool.annotations?.idempotentHint, false);
+  }
+  assert.equal(listed.tools.find(tool => tool.name === 'get_document_blocks')?.annotations?.readOnlyHint, true);
+  assert.equal(listed.tools.find(tool => tool.name === 'update_document_block')?.annotations?.destructiveHint, true);
+  const result = await clientA.callTool({ name: 'create_document', arguments: { title: 'new document' } });
+  assert.equal((result.structuredContent as { documentId: string }).documentId, 'NewDocument123');
+  await clientA.callTool({ name: 'get_document_blocks', arguments: { document: 'NewDocument123', pageToken: 'page-2', revisionId: 2 } });
+  const [append, update] = await Promise.all([
+    clientA.callTool({ name: 'append_document', arguments: { document: 'NewDocument123', text: 'new text', expectedRevision: 2 } }),
+    clientB.callTool({ name: 'update_document_block', arguments: { document: 'https://team.larksuite.com/wiki/BobWiki', blockId: 'Block123', text: 'replacement', expectedRevision: 2 } }),
+  ]);
+  assert.equal(append.isError, undefined); assert.equal(update.isError, undefined);
+  assert.deepEqual(f.lark.operations.map(op => [op.operation, op.token]), [
+    ['create', 'lark-access:alice'], ['blocks', 'lark-access:alice'], ['append', 'lark-access:alice'], ['update', 'lark-access:bob'],
+  ]);
+  assert.deepEqual(f.lark.operations[1]!.input, { document: 'NewDocument123', pageToken: 'page-2', revisionId: 2 });
+  const before = f.lark.operations.length;
+  for (const expectedRevision of [undefined, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const denied = await clientA.callTool({ name: 'update_document_block', arguments: { document: 'Document123', blockId: 'Block123', text: 'replacement', expectedRevision } });
+    assert.equal(denied.isError, true);
+  }
+  assert.equal(f.lark.operations.length, before, '缺少有效版本的修改不能进入上游');
+});
+
+test('写请求的403、过期和超时均安全返回，不刷新或自动重发写入', async t => {
+  const f = await fixture(t); const { tokens } = await f.authorize('alice', 'Writer', undefined, 'docs:read docs:write');
+  const client = await f.connect(tokens);
+  for (const error of ['forbidden', 'unauthorized', 'timeout'] as const) {
+    f.lark.forbidden.clear(); f.lark.writeError = undefined;
+    if (error === 'forbidden') f.lark.forbidden.add('alice');
+    else f.lark.writeError = error;
+    const before = f.lark.operations.length;
+    const result = await client.callTool({ name: 'append_document', arguments: { document: 'Document123', text: 'write once' } });
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.content, [{ type: 'text', text: JSON.stringify({ error, ...(error === 'timeout' ? { writeMayHaveApplied: true } : {}) }) }]);
+    assert.equal(f.lark.operations.length, before + 1);
+    assert.equal(f.lark.refreshCalls, 0);
+  }
+});
+
+test('写grant换出的只读access token不能继承原grant写能力，撤销立即生效', async t => {
+  const f = await fixture(t); const auth = await f.authorize('alice', 'Writer', undefined, 'docs:read docs:write');
+  const narrowed = await f.request('/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', client_id: auth.client.client_id,
+      refresh_token: auth.tokens.refresh_token!, scope: 'docs:read', resource: RESOURCE }) });
+  assert.equal(narrowed.status, 200);
+  const tokens = await narrowed.json() as OAuthTokens;
+  assert.equal(tokens.scope, 'docs:read');
+  const client = await f.connect(tokens);
+  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['read_document']);
+  assert.equal((await client.callTool({ name: 'create_document', arguments: { title: 'must not create' } })).isError, true);
+  assert.equal(f.lark.operations.length, 0);
+  const revoked = await f.request('/revoke', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: auth.client.client_id, token: auth.tokens.refresh_token! }) });
+  // The consumed refresh token is intentionally not a revocation credential;
+  // revoke the currently active refresh token for this grant instead.
+  assert.equal(revoked.status, 200);
+  await f.request('/revoke', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: auth.client.client_id, token: tokens.refresh_token! }) });
+  assert.equal((await f.rpc(auth.tokens.access_token)).status, 401);
+  assert.equal((await f.rpc(tokens.access_token)).status, 401);
 });
 
 test('两个客户端并发工具调用各用自身Lark授权，HTTP无共享session身份', async t => {

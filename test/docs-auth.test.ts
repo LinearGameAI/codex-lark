@@ -18,21 +18,27 @@ class FakeLark implements DocsLarkClient {
   exchangeCalls = 0;
   expireAccess = false;
   forbidden = false;
-  authorizationUrl(state: string, codeChallenge: string) { return `https://lark.example/authorize?state=${state}&code_challenge=${codeChallenge}`; }
-  async exchangeCode(code: string, verifier: string) {
+  scopes: string[] | undefined;
+  authorizationScopes: (string[] | undefined)[] = [];
+  authorizationUrl(state: string, codeChallenge: string, scopes?: string[]) { this.authorizationScopes.push(scopes); return `https://lark.example/authorize?state=${state}&code_challenge=${codeChallenge}`; }
+  async exchangeCode(code: string, verifier: string): Promise<LarkTokens> {
     this.exchangeCalls++;
     assert.match(verifier, /^[A-Za-z0-9_-]{43}$/);
-    return { accessToken: `lark-access:${code}`, refreshToken: `lark-refresh:${code}`, expiresAt: Date.now() + (this.expireAccess ? 1000 : 3_600_000), refreshExpiresAt: Date.now() + 86_400_000 };
+    return { accessToken: `lark-access:${code}`, refreshToken: `lark-refresh:${code}`, expiresAt: Date.now() + (this.expireAccess ? 1000 : 3_600_000), refreshExpiresAt: Date.now() + 86_400_000, ...(this.scopes === undefined ? {} : { scopes: this.scopes }) };
   }
-  async refreshTokens(tokens: LarkTokens) {
+  async refreshTokens(tokens: LarkTokens): Promise<LarkTokens> {
     this.refreshCalls++;
     await new Promise(resolve => setTimeout(resolve, 10));
-    return { accessToken: `${tokens.accessToken}:new`, refreshToken: `${tokens.refreshToken}:new`, expiresAt: Date.now() + 3_600_000, refreshExpiresAt: Date.now() + 86_400_000 };
+    return { accessToken: `${tokens.accessToken}:new`, refreshToken: `${tokens.refreshToken}:new`, expiresAt: Date.now() + 3_600_000, refreshExpiresAt: Date.now() + 86_400_000, ...(this.scopes === undefined ? {} : { scopes: this.scopes }) };
   }
   async identity(tokens: LarkTokens) {
     const user = tokens.accessToken.split(':')[1]!;
     return { openId: user, tenantKey: user.startsWith('foreign') ? 'other-team' : 'team', name: user };
   }
+  async createDocument(): Promise<never> { throw new Error('Auth fixture must not create documents'); }
+  async getDocumentBlocks(): Promise<never> { throw new Error('Auth fixture must not read blocks'); }
+  async appendDocument(): Promise<never> { throw new Error('Auth fixture must not append documents'); }
+  async updateDocumentBlock(): Promise<never> { throw new Error('Auth fixture must not update blocks'); }
   async readDocument(tokens: LarkTokens) {
     if (this.forbidden) throw { kind: 'forbidden' };
     return { documentId: 'doc', type: 'docx' as const, title: 'title', content: tokens.accessToken, truncated: false };
@@ -52,7 +58,7 @@ async function fixture(t: TestContext, bootstrap = false) {
   const store = new DocsStore(config.statePath, key); t.after(() => store.close());
   const lark = new FakeLark(); const provider = new DocsOAuthProvider(config, store, lark);
   const app = express();
-  app.use(mcpAuthRouter({ provider, issuerUrl: config.publicUrl, resourceServerUrl: config.resourceUrl, scopesSupported: ['docs:read'],
+  app.use(mcpAuthRouter({ provider, issuerUrl: config.publicUrl, resourceServerUrl: config.resourceUrl, scopesSupported: ['docs:read', 'docs:write'],
     authorizationOptions: { rateLimit: false }, tokenOptions: { rateLimit: false }, clientRegistrationOptions: { rateLimit: false }, revocationOptions: { rateLimit: false } }));
   app.post('/consent', express.urlencoded({ extended: false }), (req, res) => { void provider.handleConsent(req, res); });
   app.get('/lark/callback', (req, res) => { void provider.handleLarkCallback(req, res); });
@@ -66,9 +72,9 @@ async function fixture(t: TestContext, bootstrap = false) {
     assert.equal(response.status, 201);
     return await response.json() as OAuthClientInformationFull;
   }
-  async function consent(client: OAuthClientInformationFull, verifier = 'a'.repeat(43)) {
+  async function consent(client: OAuthClientInformationFull, verifier = 'a'.repeat(43), scope: string | undefined = 'docs:read') {
     const url = new URL('/authorize', config.publicUrl);
-    for (const [name, value] of Object.entries({ client_id: client.client_id, redirect_uri: client.redirect_uris[0]!, response_type: 'code', code_challenge_method: 'S256', code_challenge: challenge(verifier), scope: 'docs:read', state: 'client-state', resource: config.resourceUrl.href })) url.searchParams.set(name, value);
+    for (const [name, value] of Object.entries({ client_id: client.client_id, redirect_uri: client.redirect_uris[0]!, response_type: 'code', code_challenge_method: 'S256', code_challenge: challenge(verifier), ...(scope === undefined || scope === 'omit' ? {} : { scope }), state: 'client-state', resource: config.resourceUrl.href })) url.searchParams.set(name, value);
     const response = await request(`${url.pathname}${url.search}`);
     assert.equal(response.status, 200);
     const html = await response.text();
@@ -81,8 +87,8 @@ async function fixture(t: TestContext, bootstrap = false) {
     const csrf = html.match(/name="csrf_token" value="([^"]+)"/)![1]!;
     return { id, csrf, cookie, html, verifier };
   }
-  async function upstream(client: OAuthClientInformationFull, user = 'alice', verifier = 'a'.repeat(43)) {
-    const pending = await consent(client, verifier);
+  async function upstream(client: OAuthClientInformationFull, user = 'alice', verifier = 'a'.repeat(43), scope?: string) {
+    const pending = await consent(client, verifier, scope);
     const response = await request('/consent', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: config.publicUrl.origin, Cookie: pending.cookie }, body: new URLSearchParams({ request_id: pending.id, csrf_token: pending.csrf, decision: 'approve' }) });
     assert.equal(response.status, 200);
     const upstream = new URL(response.headers.get('location')!);
@@ -90,8 +96,8 @@ async function fixture(t: TestContext, bootstrap = false) {
     const callback = await request(`/lark/callback?${new URLSearchParams({ state, code: user })}`, { headers: { Cookie: pending.cookie } });
     return { ...pending, state, callback };
   }
-  async function authorize(client: OAuthClientInformationFull, user = 'alice', verifier = 'a'.repeat(43)) {
-    const flow = await upstream(client, user, verifier);
+  async function authorize(client: OAuthClientInformationFull, user = 'alice', verifier = 'a'.repeat(43), scope?: string) {
+    const flow = await upstream(client, user, verifier, scope);
     assert.equal(flow.callback.status, 302);
     const redirect = new URL(flow.callback.headers.get('location')!);
     assert.equal(redirect.searchParams.get('state'), 'client-state');
@@ -355,4 +361,124 @@ test('同意POST先返回安全过渡文档，再meta刷新到固定目的地，
     assert.doesNotMatch(html, /attacker\.example|<tag>|<script|access_token|refresh_token|lark-access|lark-refresh|csrf_token/);
     assert.equal(f.lark.exchangeCalls, 0);
   }
+});
+
+
+test('缺省scope仍只读，注册信息声明写权限不隐式升级，write-only请求被拒绝', async t => {
+  const f = await fixture(t);
+  const client = await f.provider.clientsStore.registerClient!({ redirect_uris: ['https://client.example/callback'], token_endpoint_auth_method: 'none', scope: 'docs:read docs:write' });
+  const flow = await f.authorize(client, 'alice', undefined, 'omit');
+  assert.match(flow.html, /团队文档只读授权/); assert.doesNotMatch(flow.html, /docs:write/);
+  assert.deepEqual(f.lark.authorizationScopes.at(-1), ['docs:read']);
+  const tokens = await (await f.exchange(client, flow.code)).json() as OAuthTokens;
+  assert.equal(tokens.scope, 'docs:read');
+  const query = new URLSearchParams({ client_id: client.client_id, redirect_uri: client.redirect_uris[0]!, response_type: 'code', code_challenge_method: 'S256', code_challenge: challenge('a'.repeat(43)), scope: 'docs:write', resource: f.config.resourceUrl.href });
+  const rejected = await f.request(`/authorize?${query}`);
+  assert.equal(rejected.status, 302); assert.equal(new URL(rejected.headers.get('location')!).searchParams.get('error'), 'invalid_scope');
+});
+
+test('显式读写同意页面说明新建修改，原样传递scope且旧只读token伪造scope不能写', async t => {
+  const f = await fixture(t); const client = await f.register();
+  const readFlow = await f.authorize(client);
+  const readTokens = await (await f.exchange(client, readFlow.code)).json() as OAuthTokens;
+  const readAuth = await f.provider.verifyAccessToken(readTokens.access_token);
+  let writes = 0;
+  const operation = async () => { writes++; return 'written'; };
+  await assert.rejects(f.provider.withLarkToken({ ...readAuth, scopes: ['docs:read', 'docs:write'] }, operation, { requiredScope: 'docs:write', retryUnauthorized: false }), /authorization|scope/i);
+  assert.equal(writes, 0);
+  const writeFlow = await f.authorize(client, 'alice', undefined, 'docs:read docs:write');
+  assert.match(writeFlow.html, /团队文档读写授权/); assert.match(writeFlow.html, /新建文档、追加和修改内容/);
+  assert.doesNotMatch(writeFlow.html, /团队文档只读授权|docs:read（只读）/);
+  assert.deepEqual(f.lark.authorizationScopes.at(-1), ['docs:read', 'docs:write']);
+  const writeTokens = await (await f.exchange(client, writeFlow.code)).json() as OAuthTokens;
+  assert.equal(writeTokens.scope, 'docs:read docs:write');
+  const writeAuth = await f.provider.verifyAccessToken(writeTokens.access_token);
+  assert.equal(await f.provider.withLarkToken(writeAuth, operation, { requiredScope: 'docs:write', retryUnauthorized: false }), 'written');
+  assert.equal(writes, 1);
+  assert.deepEqual((await f.provider.verifyAccessToken(readTokens.access_token)).scopes, ['docs:read']);
+});
+
+test('刷新只能缩小权限，读写grant签发的只读token不能借grant恢复写权限', async t => {
+  const f = await fixture(t); const client = await f.register();
+  const flow = await f.authorize(client, 'alice', undefined, 'docs:read docs:write');
+  const original = await (await f.exchange(client, flow.code)).json() as OAuthTokens;
+  await assert.rejects(f.provider.exchangeRefreshToken(client, original.refresh_token!, ['docs:write']), /scope/i);
+  const narrowed = await f.provider.exchangeRefreshToken(client, original.refresh_token!, ['docs:read']);
+  assert.equal(narrowed.scope, 'docs:read');
+  await assert.rejects(f.provider.exchangeRefreshToken(client, narrowed.refresh_token!, ['docs:read', 'docs:write']), /scope/i);
+  const auth = await f.provider.verifyAccessToken(narrowed.access_token);
+  let operations = 0;
+  await assert.rejects(f.provider.withLarkToken({ ...auth, scopes: ['docs:read', 'docs:write'] }, async () => { operations++; }, { requiredScope: 'docs:write' }), /scope|authorization/i);
+  assert.equal(operations, 0);
+  assert.equal(await f.provider.withLarkToken(auth, async () => 'read'), 'read');
+});
+
+test('上游明确返回的部分写权限不会被当成完整写授权，兼容合并scope和不返回scope', async t => {
+  const f = await fixture(t); const client = await f.register();
+  for (const scopes of [[], ['docx:document:readonly'], ['docx:document:write_only'], ['docx:document:create']]) {
+    f.lark.scopes = scopes;
+    const flow = await f.upstream(client, 'alice', undefined, 'docs:read docs:write');
+    const redirect = new URL(flow.callback.headers.get('location')!);
+    assert.equal(redirect.searchParams.get('error'), 'access_denied'); assert.equal(redirect.searchParams.has('code'), false);
+    assert.doesNotMatch(await flow.callback.text(), /lark-access|lark-refresh/);
+  }
+  for (const scopes of [['docx:document'], ['docx:document:write_only', 'docx:document:create'], undefined]) {
+    f.lark.scopes = scopes;
+    const flow = await f.authorize(client, 'alice', undefined, 'docs:read docs:write');
+    assert.equal((await f.exchange(client, flow.code)).status, 200);
+  }
+});
+
+test('写操作失败从不重发或事后刷新，过期用户token只在派发前刷新一次', async t => {
+  const f = await fixture(t); const client = await f.register();
+  const flow = await f.authorize(client, 'alice', undefined, 'docs:read docs:write');
+  const issued = await (await f.exchange(client, flow.code)).json() as OAuthTokens;
+  const auth = await f.provider.verifyAccessToken(issued.access_token);
+  for (const kind of ['unauthorized', 'forbidden', 'timeout', 'upstream']) {
+    let calls = 0;
+    await assert.rejects(f.provider.withLarkToken(auth, async () => { calls++; throw { kind }; }, { requiredScope: 'docs:write', retryUnauthorized: true }));
+    assert.equal(calls, 1); assert.equal(f.lark.refreshCalls, 0);
+  }
+  f.lark.expireAccess = true;
+  const expiring = await f.authorize(client, 'alice', undefined, 'docs:read docs:write');
+  const expiringTokens = await (await f.exchange(client, expiring.code)).json() as OAuthTokens;
+  let writes = 0;
+  const result = await f.provider.withLarkToken(await f.provider.verifyAccessToken(expiringTokens.access_token), async tokens => { writes++; return tokens.accessToken; }, { requiredScope: 'docs:write', retryUnauthorized: false });
+  assert.equal(result, 'lark-access:alice:new'); assert.equal(writes, 1); assert.equal(f.lark.refreshCalls, 1);
+});
+
+test('上游刷新若缩小写权限则撤销grant且不派发写，省略scope则保留原已知权限', async t => {
+  const f = await fixture(t); const client = await f.register(); f.lark.expireAccess = true;
+  f.lark.scopes = ['docx:document:write_only', 'docx:document:create'];
+  const flow = await f.authorize(client, 'alice', undefined, 'docs:read docs:write');
+  const tokens = await (await f.exchange(client, flow.code)).json() as OAuthTokens;
+  const auth = await f.provider.verifyAccessToken(tokens.access_token);
+  f.lark.scopes = ['docx:document:readonly']; let writes = 0;
+  await assert.rejects(f.provider.withLarkToken(auth, async () => { writes++; }, { requiredScope: 'docs:write' }), /authorize|refreshed/i);
+  assert.equal(writes, 0); await assert.rejects(f.provider.verifyAccessToken(tokens.access_token), /revoked/i);
+  f.lark.scopes = ['docx:document:write_only', 'docx:document:create'];
+  const nextFlow = await f.authorize(client, 'alice', undefined, 'docs:read docs:write');
+  const nextTokens = await (await f.exchange(client, nextFlow.code)).json() as OAuthTokens;
+  f.lark.scopes = undefined;
+  const nextAuth = await f.provider.verifyAccessToken(nextTokens.access_token);
+  const preserved = await f.provider.withLarkToken(nextAuth, async value => value.scopes, { requiredScope: 'docs:write' });
+  assert.deepEqual(preserved, ['docx:document:write_only', 'docx:document:create']);
+});
+
+test('等待上游刷新期间撤销写授权，不复活grant也不派发写操作', async t => {
+  const f = await fixture(t); const client = await f.register(); f.lark.expireAccess = true;
+  const flow = await f.authorize(client, 'alice', undefined, 'docs:read docs:write');
+  const tokens = await (await f.exchange(client, flow.code)).json() as OAuthTokens;
+  const auth = await f.provider.verifyAccessToken(tokens.access_token);
+  let entered!: () => void; const started = new Promise<void>(resolve => { entered = resolve; });
+  let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(() => release());
+  const refresh = f.lark.refreshTokens.bind(f.lark);
+  f.lark.refreshTokens = async value => { entered(); await gate; return refresh(value); };
+  let writes = 0;
+  const operation = f.provider.withLarkToken(auth, async () => { writes++; }, { requiredScope: 'docs:write' });
+  const checked = assert.rejects(operation, /revoked|authorize|refreshed/i);
+  await started; await f.provider.revokeToken(client, { token: tokens.access_token });
+  release(); await checked;
+  assert.equal(writes, 0); await assert.rejects(f.provider.verifyAccessToken(tokens.access_token), /revoked/i);
 });

@@ -12,6 +12,7 @@
 
 ## 文档 MCP 与 OAuth 维护
 
-- 文档访问必须绑定调用用户、客户端和资源，只调用固定平台的只读 API；无权限时不得回退为应用身份或其他人的 Token。文档服务须独立系统账号、私有加密数据库和本机 key 文件，不把成员 Token 或解密 key 配入多人共用的 Codex 账号或实例角色可读 Secret。
+- 文档访问必须绑定调用用户、客户端和资源，仅调用固定平台、明确白名单内的 API。默认及历史授权保持 `docs:read`；创建或编辑必须由当前用户向当前客户端显式授予 `docs:read docs:write`，不得通过刷新、配置变更或伪造客户端 scope 自动升级只读授权。无权限时不得回退为应用身份或其他人的 Token。文档服务须独立系统账号、私有加密数据库和本机 key 文件，不把成员 Token 或解密 key 配入多人共用的 Codex 账号或实例角色可读 Secret。
+- 写工具只提供空文档创建、纯文本追加和带 revision 预检查的文本块更新，不提供任意 HTTP、整篇替换、删除、文档共享权限或知识库节点管理。Lark 的 `document_revision_id` 是操作基版本，预检查加基版本参数不等于原子 compare-and-swap，不得承诺与网页或其他外部客户端的并发修改原子隔离。写入请求发出后不得因超时、网络错误或上游授权错误自动重复发送；返回 `writeMayHaveApplied: true` 或结果不确定时先核对文档现状。扩展写权限、工具或输入范围时同步更新授权文案、成员文档与安全测试。
 - OAuth 同意 HTML 使用 `Referrer-Policy: same-origin`；`no-referrer` 会使真实表单 POST 的 Origin 变成 `null`。其他 Token、回调及错误响应仍应禁止外发 referrer，不得为了授权兼容而放开文档数据或同意 POST 的 Origin/cookie/CSRF 检查。
 - Chrome 会将 `form-action 'self'` 应用于表单后的跨源 HTTP 重定向；同意 POST 应先返回受控完成文档，再以安全 GET 导航继续，不扩大 CSP 到任意地址。修改授权页、响应安全头或跳转流程时必须运行 `npm run test:browser`，覆盖真实浏览器的跨源同意/拒绝、上游回调及反向安全用例，不能只依赖手工伪造 Origin 的 HTTP 测试。

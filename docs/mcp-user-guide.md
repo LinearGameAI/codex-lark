@@ -1,6 +1,6 @@
 # 团队 Lark 文档 MCP 使用指南
 
-面向需要在 AI 中阅读公司 Lark 文档的团队成员。配置一次远程 MCP 连接，再用自己的公司 Lark 账号授权，即可让 AI 读取你有权访问的文档。
+面向需要在 AI 中阅读或编辑公司 Lark 文档的团队成员。配置远程 MCP 连接，再用自己的公司 Lark 账号授权，即可让 AI 访问你有权使用的文档。**默认只读；写入必须单独请求并确认授权，不会自动升级已有连接。**
 
 普通成员不需要创建 Lark 应用、登录服务器、安装 Lark CLI，也不需要 App Secret、AWS 凭据或管理后台 Token。
 
@@ -22,7 +22,7 @@ https://mcp.yoroll.io/lark/mcp
 | 传输类型 | HTTP / Streamable HTTP |
 | 服务器 URL | `https://mcp.yoroll.io/lark/mcp` |
 | 认证方式 | OAuth；使用客户端支持的自动注册 DCR 或 CIMD |
-| Scope（仅在客户端要求时填写） | `docs:read` |
+| Scope（仅在客户端要求时填写） | 默认只读：`docs:read`；需要写入：`docs:read docs:write` |
 | API Key / 共享 Bearer Token | 不填写 |
 | Client ID / Client Secret | 使用自动配置，不填写 Lark 应用的 ID 或 Secret |
 
@@ -120,7 +120,7 @@ claude mcp add --transport http yoroll-lark-docs --scope user https://mcp.yoroll
 
 ## 浏览器授权时会看到什么
 
-1. 首先看到本服务的只读授权页，确认客户端名称与回调地址，点击“同意并登录飞书”。
+1. 首先看到本服务的授权页，确认客户端名称、回调地址和实际申请的权限。只读连接应显示 `docs:read`；写入连接应同时说明 `docs:read docs:write` 及创建、编辑能力。确认后点击“同意并登录飞书”。
 2. 跳转到 Lark，用**自己的公司 Lark 账号**登录并确认授权。页面上的应用名称可能显示 **simple's codex**，这是本服务复用的企业应用，不代表只能在 Codex 中使用。
 3. 授权后回到 AI 客户端。某些客户端还需要手动启用连接器或重新打开会话。
 
@@ -144,14 +144,65 @@ claude mcp add --transport http yoroll-lark-docs --scope user https://mcp.yoroll
 
 成功时，AI 应实际调用 `read_document`，拿到标题、正文及是否截断的结果。仅看到“已连接”，不代表已经读取了某篇文档。
 
-## 可以读什么
+## 需要 AI 新建或编辑文档
+
+写功能的线上发布状态见[维护手册的状态说明](./team-docs-mcp.md#状态与边界)。服务地址不变，但需要满足以下条件：
+
+1. 团队管理员已为应用开通用户身份的 `docx:document:write_only`、`docx:document:create`，完成版本发布及必要审批，应用可用范围包含你。
+2. AI 客户端显式请求 **`docs:read docs:write`**，并由你重新完成 OAuth。旧只读登录、普通刷新或管理员在后台勾选权限都不会自动赋予写能力。
+3. 你本人对目标文档或创建位置有对应权限；只能阅读的文档仍不能编辑。
+
+Codex CLI 可在自己的系统账号下重新授权：
+
+```sh
+codex mcp logout yoroll-lark-docs
+codex mcp login yoroll-lark-docs --scopes docs:read,docs:write
+```
+
+这里的 `--scopes` 是 MCP 服务权限，不是 Lark 后台的上游权限名。退出本机登录不等于撤销原服务端授权；授权页应明确显示本次申请写能力。完成后重新打开会话，检查工具列表。
+
+其他客户端若支持配置 OAuth Scope，填写 `docs:read docs:write` 并重新连接；有些客户端会自动发现并请求服务支持的权限，无需手填，以授权页是否明确显示创建、编辑能力为准。若重新连接仍只能请求只读权限，则继续只读，不要自行拼接或修改临时授权/回调 URL。不要为获取写能力复制同事的 Token 或改用共享应用身份。
+
+写授权连接提供以下工具；历史只读连接仍只有 `read_document`：
+
+| 工具 | 用途 |
+| --- | --- |
+| `get_document_blocks(document, pageToken?, revisionId?)` | 读取块 ID、类型、文本和文档 revision；分页时同时沿用返回的 page token 与 revision ID，读取同一版本快照。 |
+| `create_document(title, folderToken?)` | 在本人有权使用的位置创建空白新版文档；未指定文件夹时使用个人默认位置，返回文档 ID。 |
+| `append_document(document, text, expectedRevision?)` | 以普通文本段落追加内容；可提供 revision 做写前版本预检查，并携带该操作基版本。 |
+| `update_document_block(document, blockId, text, expectedRevision)` | 更新指定文本块；先读取块和 revision，再用该 revision 预检查并作为操作基版本，不替换整篇文档。 |
+
+上述 `document` 可填写所属平台的 docx / Wiki 原始链接，或新建结果中的文档 ID；创建结果不承诺返回可点击链接。追加单次最多 20,000 个字符、50 个段落，每段最多 2,000 个字符；块更新文本最多 2,000 个字符。字符数按 Unicode 字符计算；整个 MCP 请求还受 64 KiB 大小限制，某些文本或 JSON 编码可能更早达到请求上限。超限会拒绝，不会静默截断。
+
+块更新仅支持文本类型，会替换该块文本，可能丢失原来的行内格式；不要用它覆盖需要保留格式的内容，也不会把表格、图片等当作普通文本覆盖。不支持整篇删除或替换、任意富文本、知识库节点管理或修改共享权限。
+
+版本预检查会拒绝已观察到的旧版本，但**不是原子锁**：Lark 的 revision 参数表示操作基版本，不能保证与网页或其他客户端的同时修改原子隔离。对正在多人编辑的内容，修改后仍应核对实际结果。
+
+可以让 AI 这样操作：
+
+```text
+请在下面文档末尾追加以下文字，不修改已有内容：
+【文档链接】
+【需要追加的文字】
+```
+
+```text
+请先读取下面文档的块与最新 revision，找到“交付日期”所在文本块，
+把日期改成我指定的日期，再使用读取到的 revision 更新该块。
+若文档版本已变化，请重新读取确认，不要覆盖其他人的修改。
+【文档链接与目标日期】
+```
+
+写请求不会在超时、网络错误或授权错误后自动重复发送。**返回 `writeMayHaveApplied: true` 表示写入可能已经生效**，不应被当成“确定没写”。若收到此标志或未收到明确成功结果，先核对文档或创建位置，确认是否已经生效，避免重复追加或重复建文档。
+
+## 可以访问什么
 
 - 当前服务接入的是团队的 **Lark 国际版**，支持官方 `larksuite.com` 租户链接，包括 `example.jp.larksuite.com` 这类地区域名。
 - 支持新版文档 `/docx/…`，以及知识库 `/wiki/…` 中指向新版文档的节点；只读指定文档，不会递归读取整个知识库。
 - 只使用你的身份和原有文档权限，不会借用管理员或同事的账号；不需要为了此服务单独把每篇文档分享给机器人。
-- 当前不支持旧版文档、电子表格、多维表格、附件、图片识别或文档搜索，也没有创建、编辑、删除工具。
+- 当前不支持旧版文档、电子表格、多维表格、附件、图片识别或文档搜索。写工具仅在单独写授权后提供上述能力，不提供删除工具。
 
-当前工具为 `read_document(url, maxChars?)`，默认返回最多 60,000 个正文字符，允许指定 1–100,000。若返回 `truncated: true`，说明没有拿到完整正文；可让 AI 指定更大的 `maxChars` 重新读取，仍超限时提供分章节文档。本工具没有从指定偏移继续读取的参数，不能把重复读取开头当成“读到了下一段”。
+正文读取工具为 `read_document(url, maxChars?)`，默认返回最多 60,000 个正文字符，允许指定 1–100,000。若返回 `truncated: true`，说明没有拿到完整正文；可让 AI 指定更大的 `maxChars` 重新读取，仍超限时提供分章节文档。本工具没有从指定偏移继续读取的参数，不能把重复读取开头当成“读到了下一段”。
 
 读取结果会交给你所使用的 AI 客户端处理，其会话记录按该客户端规则保存；本服务不跨成员缓存正文，也不会把一个成员的个人 Token 分配给其他成员。
 
@@ -162,8 +213,11 @@ claude mcp add --transport http yoroll-lark-docs --scope user https://mcp.yoroll
 | 要求提供“管理员平台 Token” | 检查地址，通常误填成了旧 `/mcp`；改为完整 `/lark/mcp`，认证使用 OAuth。 |
 | 直接在浏览器打开 MCP 地址显示 401 或 405 | MCP 地址不是普通网页。在 AI 的 MCP/连接器设置中添加并登录，不要据此判断服务故障。 |
 | 提示应用未开放、账号不允许或授权被拒绝 | 确认登录的是自己的公司 Lark 账号；联系团队管理员检查应用可用范围及账号所属团队。普通成员不需要自己创建应用。 |
-| 提示 `invalid_scope` 或只读 scope 不匹配 | 如果客户端要求手填 MCP Scope，只填 `docs:read`；不要把 Lark 开发者后台的上游权限名填进这里。 |
-| 连接成功，但文档返回 `forbidden` | 先确认本人能在 Lark 打开该文档；请文档所有者授予你阅读权限。仍失败时联系维护者检查接口权限或平台安全限制。重复登录不能替代文档授权。 |
+| 提示 `invalid_scope` 或 scope 不匹配 | 只读连接填 `docs:read`；写连接同时填 `docs:read docs:write`，不能只填 `docs:write`。不要把 Lark 开发者后台的上游权限名填进这里。 |
+| 连接成功，但文档返回 `forbidden` | 先确认本人能在 Lark 阅读或编辑该文档；请文档所有者授予相应权限。仍失败时联系维护者检查接口权限或平台安全限制。重复登录不能替代文档授权。 |
+| 后台已加写权限，但没有写工具 | 当前连接可能仍是只读授权；确认服务已发布写版本，让客户端显式请求 `docs:read docs:write` 并重新 OAuth。 |
+| 更新返回 `revision_conflict` | 重新读取目标块和最新 revision，确认其他人的修改后再生成新更新；不要强制覆盖。 |
+| 返回 `writeMayHaveApplied: true`，或写请求超时/没有明确成功 | 写入可能已经生效。先核对文档或创建位置，再决定是否重新发起；不要盲目重试。 |
 | 返回 `unsupported_document` | 链接类型尚未支持；提供新版 docx 或 Wiki 中的 docx。 |
 | 返回 `invalid_request` 或 `not_found` | 重新复制公司 Lark 的原始文档链接，确认没有截断且文档未被删除；不要手工替换地区域名或文档 token。 |
 | 返回 `response_too_large` 或正文被截断 | 使用较短或分章节文档。增加 `maxChars` 不会解除上游响应大小限制；不要让 AI 声称已经读完未返回的内容。 |

@@ -1,18 +1,21 @@
-import type { DocsLarkClient, DocumentResult, LarkIdentity, LarkTokens } from './types.ts';
+import type { AppendedDocument, CreatedDocument, DocsLarkClient, DocumentBlocks, DocumentResult, LarkIdentity, LarkTokens, UpdatedDocumentBlock } from './types.ts';
 
 export const DEFAULT_DOCS_SCOPES = [
   'docx:document:readonly', 'wiki:wiki:readonly', 'contact:user.base:readonly', 'offline_access',
 ] as const;
+export const WRITE_DOCS_SCOPES = ['docx:document:write_only', 'docx:document:create'] as const;
 
 export type DocsUpstreamErrorKind = 'invalid_request' | 'unsupported_document' | 'unauthorized'
-  | 'forbidden' | 'not_found' | 'timeout' | 'response_too_large' | 'upstream';
+  | 'forbidden' | 'not_found' | 'revision_conflict' | 'unsupported_block' | 'timeout' | 'response_too_large' | 'upstream';
 const messages: Record<DocsUpstreamErrorKind, string> = {
-  invalid_request: '请提供所属平台的官方租户文档链接和有效读取参数。',
+  invalid_request: '请提供有效的所属平台文档链接、文档 ID 和操作参数。',
   unsupported_document: '目前仅支持 docx 文档及指向 docx 的 Wiki；不支持旧版 doc、表格、多维表格或文件。',
   unauthorized: '用户授权已失效，请重新授权。',
-  forbidden: '当前用户无权读取此文档，或未授予所需只读权限。',
+  forbidden: '当前用户无权执行此文档操作，或未授予所需权限。',
   not_found: '文档或知识库节点不存在。',
-  timeout: '读取 Lark 服务超时，请稍后重试。',
+  revision_conflict: '文档版本已变化，请重新读取后再确认修改。',
+  unsupported_block: '仅支持更新纯文本段落、标题、列表、代码、引用和待办块；不支持页面或其他块。',
+  timeout: 'Lark 请求超时；写入结果可能未知，请先检查文档，不要直接重复提交。',
   response_too_large: 'Lark 响应超过安全大小限制。',
   upstream: 'Lark 服务请求失败或响应格式无效。',
 };
@@ -21,9 +24,10 @@ const messages: Record<DocsUpstreamErrorKind, string> = {
 export class DocsUpstreamError extends Error {
   readonly kind: DocsUpstreamErrorKind;
   readonly code: number | undefined;
-  constructor(kind: DocsUpstreamErrorKind, code?: number) {
+  readonly writeMayHaveApplied: boolean;
+  constructor(kind: DocsUpstreamErrorKind, code?: number, writeMayHaveApplied = false) {
     super(messages[kind]);
-    this.name = 'DocsUpstreamError'; this.kind = kind; this.code = code;
+    this.name = 'DocsUpstreamError'; this.kind = kind; this.code = code; this.writeMayHaveApplied = writeMayHaveApplied;
   }
 }
 
@@ -35,6 +39,9 @@ type Json = Record<string, unknown>;
 const RESPONSE_LIMIT = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT = 15_000;
 const tokenPattern = /^[A-Za-z0-9_-]{1,256}$/;
+const textKeys: Record<number, string> = { 2: 'text', 3: 'heading1', 4: 'heading2', 5: 'heading3', 6: 'heading4', 7: 'heading5',
+  8: 'heading6', 9: 'heading7', 10: 'heading8', 11: 'heading9', 12: 'bullet', 13: 'ordered', 14: 'code', 15: 'quote', 17: 'todo' };
+const revision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
 const expiredCodes = new Set([20003, 20004, 20005, 20026, 20037, 20064, 20065, 20073,
   99991661, 99991663, 99991668, 99991669, 99991671, 99991677]);
 const forbiddenCodes = new Set([20010, 131006, 1770032, 99991672, 99991676, 99991679, 230027]);
@@ -46,6 +53,7 @@ function upstreamError(status: number, code?: number, oauthError?: unknown): Doc
   if (status === 401 || (code !== undefined && expiredCodes.has(code)) || oauthError === 'invalid_grant') return new DocsUpstreamError('unauthorized', numeric);
   if (status === 403 || (code !== undefined && forbiddenCodes.has(code))) return new DocsUpstreamError('forbidden', numeric);
   if (status === 404 || (code !== undefined && missingCodes.has(code))) return new DocsUpstreamError('not_found', numeric);
+  if (status === 409) return new DocsUpstreamError('revision_conflict', numeric);
   return new DocsUpstreamError('upstream', numeric);
 }
 
@@ -75,6 +83,7 @@ export class LarkDocsClient implements DocsLarkClient {
   private readonly apiBase: string;
   private readonly accountBase: string;
   private readonly scopes: string[];
+  private readonly mutations = new Map<string, Promise<unknown>>();
 
   constructor(options: Options) {
     if (!['lark', 'feishu'].includes(options.domain) || !options.appId || !options.appSecret) throw new DocsUpstreamError('invalid_request');
@@ -83,19 +92,21 @@ export class LarkDocsClient implements DocsLarkClient {
     if (redirect.username || redirect.password || (redirect.protocol !== 'https:'
       && !(redirect.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(redirect.hostname)))) throw new DocsUpstreamError('invalid_request');
     this.scopes = [...new Set(options.scopes ?? DEFAULT_DOCS_SCOPES)];
-    // This client has no write surface and never requests write scopes, even by configuration.
+    // Default authorization remains read-only. Writes require an explicit MCP scope.
     if (this.scopes.some(scope => !(DEFAULT_DOCS_SCOPES as readonly string[]).includes(scope))) throw new DocsUpstreamError('invalid_request');
     this.options = { ...options }; this.fetcher = options.fetch ?? globalThis.fetch; this.now = options.now ?? Date.now;
     this.apiBase = options.domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
     this.accountBase = options.domain === 'lark' ? 'https://accounts.larksuite.com' : 'https://accounts.feishu.cn';
   }
 
-  authorizationUrl(state: string, codeChallenge: string): string {
+  authorizationUrl(state: string, codeChallenge: string, scopes: string[] = ['docs:read']): string {
     if (typeof state !== 'string' || !state || state.length > 1024 || /[\x00-\x20]/.test(state)
       || !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge)) throw new DocsUpstreamError('invalid_request');
+    if (!Array.isArray(scopes) || scopes.some(scope => !['docs:read', 'docs:write'].includes(scope))) throw new DocsUpstreamError('invalid_request');
+    const upstreamScopes = [...this.scopes, ...(scopes.includes('docs:write') ? WRITE_DOCS_SCOPES : [])];
     const url = new URL('/open-apis/authen/v1/authorize', this.accountBase);
     url.search = new URLSearchParams({ client_id: this.options.appId, redirect_uri: this.options.redirectUri,
-      response_type: 'code', scope: this.scopes.join(' '), state, code_challenge: codeChallenge, code_challenge_method: 'S256' }).toString();
+      response_type: 'code', scope: upstreamScopes.join(' '), state, code_challenge: codeChallenge, code_challenge_method: 'S256' }).toString();
     return url.toString();
   }
 
@@ -118,6 +129,10 @@ export class LarkDocsClient implements DocsLarkClient {
     const now = this.now();
     if (!credential(payload.access_token) || !Number.isSafeInteger(payload.expires_in) || Number(payload.expires_in) <= 0) throw new DocsUpstreamError('upstream');
     const result: LarkTokens = { accessToken: payload.access_token, expiresAt: now + Number(payload.expires_in) * 1000 };
+    if (payload.scope !== undefined) {
+      if (typeof payload.scope !== 'string' || payload.scope.length > 8192 || !/^[A-Za-z0-9_: .-]*$/.test(payload.scope)) throw new DocsUpstreamError('upstream');
+      result.scopes = [...new Set(payload.scope.split(' ').filter(Boolean))];
+    }
     if (payload.refresh_token !== undefined) {
       if (!credential(payload.refresh_token)) throw new DocsUpstreamError('upstream');
       result.refreshToken = payload.refresh_token;
@@ -141,15 +156,8 @@ export class LarkDocsClient implements DocsLarkClient {
   async readDocument(tokens: LarkTokens, input: { url: string; maxChars?: number }): Promise<DocumentResult> {
     const maxChars = input.maxChars ?? 60_000;
     if (!Number.isInteger(maxChars) || maxChars < 1 || maxChars > 100_000) throw new DocsUpstreamError('invalid_request');
-    const document = this.documentUrl(input.url);
-    let documentId = document.token;
-    if (document.type === 'wiki') {
-      const payload = data(await this.userGet(`/open-apis/wiki/v2/spaces/get_node?token=${encodeURIComponent(document.token)}`, tokens));
-      if (!object(payload.node)) throw new DocsUpstreamError('upstream');
-      if (payload.node.obj_type !== 'docx') throw new DocsUpstreamError('unsupported_document');
-      if (typeof payload.node.obj_token !== 'string' || !tokenPattern.test(payload.node.obj_token)) throw new DocsUpstreamError('upstream');
-      documentId = payload.node.obj_token;
-    }
+    this.documentUrl(input.url); // Preserve the existing read surface: URLs only, never bare IDs.
+    const documentId = await this.resolveDocument(tokens, input.url);
     const prefix = `/open-apis/docx/v1/documents/${encodeURIComponent(documentId)}`;
     const metadata = data(await this.userGet(prefix, tokens));
     if (!object(metadata.document) || typeof metadata.document.title !== 'string'
@@ -164,6 +172,122 @@ export class LarkDocsClient implements DocsLarkClient {
     }
     const content = truncated ? characters.join('') + '\n\n[内容已截断]' : raw.content;
     return { documentId, type: 'docx', title: metadata.document.title, content, truncated };
+  }
+
+  async createDocument(tokens: LarkTokens, input: { title: string; folderToken?: string }): Promise<CreatedDocument> {
+    if (typeof input.title !== 'string' || !input.title.trim() || [...input.title].length > 800
+      || /[\x00-\x1f\x7f]/.test(input.title) || (input.folderToken !== undefined && (typeof input.folderToken !== 'string' || !tokenPattern.test(input.folderToken)))) throw new DocsUpstreamError('invalid_request');
+    const payload = data(await this.userWrite('/open-apis/docx/v1/documents', tokens, 'POST', {
+      title: input.title, ...(input.folderToken !== undefined ? { folder_token: input.folderToken } : {}),
+    }));
+    const document = payload.document;
+    if (!object(document) || typeof document.document_id !== 'string' || !tokenPattern.test(document.document_id)
+      || typeof document.title !== 'string' || !revision(document.revision_id)) throw new DocsUpstreamError('upstream', undefined, true);
+    return { documentId: document.document_id, title: document.title, revisionId: document.revision_id };
+  }
+
+  async getDocumentBlocks(tokens: LarkTokens, input: { document: string; pageToken?: string; revisionId?: number }): Promise<DocumentBlocks> {
+    if ((input.revisionId !== undefined && !revision(input.revisionId))
+      || (input.pageToken !== undefined && (typeof input.pageToken !== 'string' || !input.pageToken || input.pageToken.length > 2048 || /[\x00-\x20\x7f]/.test(input.pageToken)))) throw new DocsUpstreamError('invalid_request');
+    const documentId = await this.resolveDocument(tokens, input.document);
+    const revisionId = input.revisionId ?? await this.documentRevision(tokens, documentId);
+    const query = new URLSearchParams({ page_size: '100', document_revision_id: String(revisionId),
+      ...(input.pageToken !== undefined ? { page_token: input.pageToken } : {}) });
+    const payload = data(await this.userGet(`/open-apis/docx/v1/documents/${documentId}/blocks?${query}`, tokens));
+    if (!Array.isArray(payload.items) || payload.items.length > 100 || typeof payload.has_more !== 'boolean'
+      || (payload.has_more && (typeof payload.page_token !== 'string' || !payload.page_token || payload.page_token.length > 2048 || /[\x00-\x20\x7f]/.test(payload.page_token)))) throw new DocsUpstreamError('upstream');
+    return { documentId, revisionId, items: payload.items.map(block => this.blockSummary(block)), hasMore: payload.has_more,
+      ...(payload.has_more ? { pageToken: payload.page_token as string } : {}) };
+  }
+
+  async appendDocument(tokens: LarkTokens, input: { document: string; text: string; expectedRevision?: number }): Promise<AppendedDocument> {
+    this.plainText(input.text, 20000);
+    if (!input.text || (input.expectedRevision !== undefined && !revision(input.expectedRevision))) throw new DocsUpstreamError('invalid_request');
+    const lines = input.text.replace(/\r\n?/g, '\n').split('\n');
+    if (lines.length > 50 || lines.some(line => [...line].length > 2000)) throw new DocsUpstreamError('invalid_request');
+    const documentId = await this.resolveDocument(tokens, input.document);
+    return this.mutate(documentId, async () => {
+      if (input.expectedRevision !== undefined && await this.documentRevision(tokens, documentId) !== input.expectedRevision) throw new DocsUpstreamError('revision_conflict');
+      const query = new URLSearchParams({ document_revision_id: String(input.expectedRevision ?? -1) });
+      const payload = data(await this.userWrite(`/open-apis/docx/v1/documents/${documentId}/blocks/${documentId}/children?${query}`, tokens, 'POST', {
+        children: lines.map(content => ({ block_type: 2, text: { elements: [{ text_run: { content } }] } })), index: -1,
+      }));
+      if (!revision(payload.document_revision_id) || !Array.isArray(payload.children) || payload.children.length !== lines.length) throw new DocsUpstreamError('upstream', undefined, true);
+      const blockIds = payload.children.map(block => {
+        if (!object(block) || typeof block.block_id !== 'string' || !tokenPattern.test(block.block_id)) throw new DocsUpstreamError('upstream', undefined, true);
+        return block.block_id;
+      });
+      return { documentId, revisionId: payload.document_revision_id, blockIds };
+    });
+  }
+
+  async updateDocumentBlock(tokens: LarkTokens, input: { document: string; blockId: string; text: string; expectedRevision: number }): Promise<UpdatedDocumentBlock> {
+    this.plainText(input.text, 2000);
+    if (typeof input.blockId !== 'string' || !tokenPattern.test(input.blockId) || !revision(input.expectedRevision)) throw new DocsUpstreamError('invalid_request');
+    const documentId = await this.resolveDocument(tokens, input.document);
+    if (input.blockId === documentId) throw new DocsUpstreamError('unsupported_block');
+    return this.mutate(documentId, async () => {
+      if (await this.documentRevision(tokens, documentId) !== input.expectedRevision) throw new DocsUpstreamError('revision_conflict');
+      const path = `/open-apis/docx/v1/documents/${documentId}/blocks/${input.blockId}?document_revision_id=${input.expectedRevision}`;
+      const current = data(await this.userGet(path, tokens));
+      const block = this.blockSummary(current.block);
+      if (block.blockId !== input.blockId || !textKeys[block.blockType] || !block.textComplete) throw new DocsUpstreamError('unsupported_block');
+      const payload = data(await this.userWrite(path, tokens, 'PATCH', { update_text_elements: { elements: [{ text_run: { content: input.text } }] } }));
+      if (!revision(payload.document_revision_id) || !object(payload.block) || payload.block.block_id !== input.blockId) throw new DocsUpstreamError('upstream', undefined, true);
+      return { documentId, revisionId: payload.document_revision_id, blockId: input.blockId };
+    });
+  }
+
+  private async mutate<T>(documentId: string, operation: () => Promise<T>): Promise<T> {
+    // Serializes this process only; Lark's revision parameter is not an atomic lock
+    // against edits from another process or the document's web editor.
+    const previous = this.mutations.get(documentId) ?? Promise.resolve();
+    const result = previous.catch(() => {}).then(operation);
+    this.mutations.set(documentId, result);
+    try { return await result; }
+    finally { if (this.mutations.get(documentId) === result) this.mutations.delete(documentId); }
+  }
+
+  private plainText(value: string, limit: number) {
+    if (typeof value !== 'string' || [...value].length > limit || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)) throw new DocsUpstreamError('invalid_request');
+  }
+
+  private blockSummary(value: unknown): DocumentBlocks['items'][number] {
+    if (!object(value) || typeof value.block_id !== 'string' || !tokenPattern.test(value.block_id)
+      || !Number.isSafeInteger(value.block_type) || Number(value.block_type) < 1) throw new DocsUpstreamError('upstream');
+    const result: DocumentBlocks['items'][number] = { blockId: value.block_id, blockType: Number(value.block_type) };
+    const key = textKeys[result.blockType];
+    if (key) {
+      const text = value[key];
+      if (!object(text) || !Array.isArray(text.elements)) throw new DocsUpstreamError('upstream');
+      let content = ''; let complete = true;
+      for (const element of text.elements) {
+        if (!object(element)) throw new DocsUpstreamError('upstream');
+        if (object(element.text_run) && typeof element.text_run.content === 'string') content += element.text_run.content;
+        else { content += '[非纯文本元素]'; complete = false; }
+      }
+      result.text = content;
+      result.textComplete = complete;
+    }
+    return result;
+  }
+
+  private async documentRevision(tokens: LarkTokens, documentId: string): Promise<number> {
+    const payload = data(await this.userGet(`/open-apis/docx/v1/documents/${documentId}`, tokens));
+    if (!object(payload.document) || payload.document.document_id !== documentId || !revision(payload.document.revision_id)) throw new DocsUpstreamError('upstream');
+    return payload.document.revision_id;
+  }
+
+  private async resolveDocument(tokens: LarkTokens, input: string): Promise<string> {
+    if (typeof input !== 'string') throw new DocsUpstreamError('invalid_request');
+    if (tokenPattern.test(input)) return input;
+    const document = this.documentUrl(input);
+    if (document.type === 'docx') return document.token;
+    const payload = data(await this.userGet(`/open-apis/wiki/v2/spaces/get_node?token=${encodeURIComponent(document.token)}`, tokens));
+    if (!object(payload.node)) throw new DocsUpstreamError('upstream');
+    if (payload.node.obj_type !== 'docx') throw new DocsUpstreamError('unsupported_document');
+    if (typeof payload.node.obj_token !== 'string' || !tokenPattern.test(payload.node.obj_token)) throw new DocsUpstreamError('upstream');
+    return payload.node.obj_token;
   }
 
   private documentUrl(input: string): { type: 'docx' | 'wiki'; token: string } {
@@ -189,6 +313,20 @@ export class LarkDocsClient implements DocsLarkClient {
   private userGet(path: string, tokens: LarkTokens): Promise<Json> {
     if (!credential(tokens.accessToken)) return Promise.reject(new DocsUpstreamError('unauthorized'));
     return this.request(path, { method: 'GET', headers: { authorization: `Bearer ${tokens.accessToken}` } });
+  }
+
+  private userWrite(path: string, tokens: LarkTokens, method: 'POST' | 'PATCH', body: Json): Promise<Json> {
+    if (!credential(tokens.accessToken)) return Promise.reject(new DocsUpstreamError('unauthorized'));
+    // A mutation is sent once only. A timeout/transport failure may have committed upstream.
+    return this.request(path, { method, headers: { authorization: `Bearer ${tokens.accessToken}`, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(response => {
+      data(response); // Validate the envelope while uncertain mutation failures are still tagged below.
+      return response;
+    }).catch(error => {
+      if (error instanceof DocsUpstreamError && !['unauthorized', 'forbidden', 'not_found', 'revision_conflict'].includes(error.kind)) {
+        throw new DocsUpstreamError(error.kind, error.code, true);
+      }
+      throw error;
+    });
   }
 
   private async request(path: string, init: RequestInit): Promise<Json> {

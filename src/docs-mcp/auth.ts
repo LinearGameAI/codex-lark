@@ -17,6 +17,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const MONTH = 30 * 24 * HOUR;
 const READ_SCOPE = 'docs:read';
+const WRITE_SCOPE = 'docs:write';
 const opaque = () => randomBytes(32).toString('base64url');
 const hash = (value: string) => createHash('sha256').update(value).digest('base64url');
 const escaped = (value: string) => value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
@@ -141,9 +142,11 @@ export class DocsOAuthProvider implements OAuthServerProvider {
     return client;
   }
 
-  private scopes(requested: string[] | undefined, allowed: string[] = [READ_SCOPE], defaults = true) {
-    const scopes = requested?.length ? [...new Set(requested)] : defaults ? [...allowed] : [];
-    if (scopes.some(scope => !scope || !allowed.includes(scope))) throw new InvalidScopeError('Only granted read-only document scopes are permitted');
+  private scopes(requested: string[] | undefined, allowed: string[] = [READ_SCOPE, WRITE_SCOPE], defaults = true) {
+    // New capabilities must never change omitted-scope authorization or an old grant.
+    const scopes = requested?.length ? [...new Set(requested)] : defaults ? [READ_SCOPE] : [];
+    if (scopes.some(scope => !scope || !allowed.includes(scope))
+      || (scopes.includes(WRITE_SCOPE) && !scopes.includes(READ_SCOPE))) throw new InvalidScopeError('Only explicitly granted document scopes are permitted; docs:write requires docs:read');
     return scopes;
   }
 
@@ -181,7 +184,13 @@ export class DocsOAuthProvider implements OAuthServerProvider {
     // suppressed. Token/callback/error responses keep no-referrer above.
     res.set('Referrer-Policy', 'same-origin');
     res.cookie(cookieName, cookie, { ...this.cookieOptions, maxAge: 10 * MINUTE });
-    res.type('html').send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>团队文档只读授权</title><h1>允许此客户端读取文档？</h1><p>客户端：<strong>${escaped(registered.client_name || registered.client_id)}</strong></p><p>客户端 ID：${escaped(registered.client_id)}</p><p>完成后返回：${escaped(params.redirectUri)}</p><p>权限：docs:read（只读）。使用你本人的飞书身份和文档访问权限，不会使用其他成员的身份。</p><form method="post" action="/consent"><input type="hidden" name="request_id" value="${id}"><input type="hidden" name="csrf_token" value="${csrf}"><button name="decision" value="approve">同意并登录飞书</button> <button name="decision" value="deny">拒绝</button></form></html>`);
+    const writable = request.scopes.includes(WRITE_SCOPE);
+    const title = writable ? '团队文档读写授权' : '团队文档只读授权';
+    const heading = writable ? '允许此客户端读取、新建和修改文档？' : '允许此客户端读取文档？';
+    const permission = writable
+      ? 'docs:read（读取）和 docs:write（新建文档、追加和修改内容）。写入会实际改变文档内容；仅能修改你本人有编辑权限的文档。'
+      : 'docs:read（只读）。不会授予新建、编辑或删除文档的权限。';
+    res.type('html').send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>${title}</title><h1>${heading}</h1><p>客户端：<strong>${escaped(registered.client_name || registered.client_id)}</strong></p><p>客户端 ID：${escaped(registered.client_id)}</p><p>完成后返回：${escaped(params.redirectUri)}</p><p>权限：${permission}使用你本人的飞书身份和文档访问权限，不会使用其他成员的身份。</p><form method="post" action="/consent"><input type="hidden" name="request_id" value="${id}"><input type="hidden" name="csrf_token" value="${csrf}"><button name="decision" value="approve">同意并登录飞书</button> <button name="decision" value="deny">拒绝</button></form></html>`);
   }
 
   private cookie(req: Request, name: string) {
@@ -234,7 +243,7 @@ export class DocsOAuthProvider implements OAuthServerProvider {
       }
       const state = opaque(); const verifier = opaque();
       this.store.set('lark-flow', state, { ...pending, verifier } satisfies LarkFlow, Date.now() + 10 * MINUTE);
-      this.consentComplete(res, this.lark.authorizationUrl(state, hash(verifier)));
+      this.consentComplete(res, this.lark.authorizationUrl(state, hash(verifier), pending.scopes));
     } catch (error) { this.browserError(res, error); }
   }
 
@@ -260,9 +269,18 @@ export class DocsOAuthProvider implements OAuthServerProvider {
     }
   }
 
-  private validateLarkTokens(tokens: LarkTokens) {
+  private validateLarkTokens(tokens: LarkTokens, scopes: string[] = [READ_SCOPE]) {
     if (!tokens.accessToken || !Number.isFinite(tokens.expiresAt) || tokens.expiresAt <= Date.now()
       || (tokens.refreshExpiresAt !== undefined && !Number.isFinite(tokens.refreshExpiresAt))) throw new AccessDeniedError('User authorization is not valid');
+    this.validateLarkScopes(tokens, scopes);
+  }
+
+  private validateLarkScopes(tokens: LarkTokens, scopes: string[]) {
+    // Some Lark token responses omit scope. If provided, do not promote a partial
+    // upstream grant to MCP write access. APIs still enforce the user's own ACL.
+    if (tokens.scopes !== undefined && (!Array.isArray(tokens.scopes) || tokens.scopes.some(scope => typeof scope !== 'string'))) throw new AccessDeniedError('User authorization scopes are invalid');
+    if (scopes.includes(WRITE_SCOPE) && tokens.scopes !== undefined && !tokens.scopes.includes('docx:document')
+      && (!tokens.scopes.includes('docx:document:write_only') || !tokens.scopes.includes('docx:document:create'))) throw new AccessDeniedError('User must authorize document creation and editing');
   }
 
   async handleLarkCallback(req: Request, res: Response): Promise<void> {
@@ -281,7 +299,7 @@ export class DocsOAuthProvider implements OAuthServerProvider {
       }
       const code = this.field(req.query.code);
       const tokens = await this.lark.exchangeCode(code, pending.verifier);
-      this.validateLarkTokens(tokens);
+      this.validateLarkTokens(tokens, pending.scopes);
       const identity = await this.lark.identity(tokens);
       const ownCode = opaque(); const grantId = opaque(); const expiresAt = Date.now() + MONTH;
       this.store.transaction(() => {
@@ -395,11 +413,13 @@ export class DocsOAuthProvider implements OAuthServerProvider {
     finally { if (this.locks.get(id) === result) this.locks.delete(id); }
   }
 
-  private async userTokens(auth: AuthInfo, rejectedAccess?: string) {
+  private async userTokens(auth: AuthInfo, requiredScope: 'docs:read' | 'docs:write', rejectedAccess?: string) {
     const actual = await this.verifyAccessToken(auth.token);
     if (actual.clientId !== auth.clientId || auth.resource?.href !== this.config.resourceUrl.href || !actual.scopes.includes(READ_SCOPE)
       || actual.extra?.grantId !== auth.extra?.grantId || actual.extra?.user !== auth.extra?.user || actual.extra?.tenant !== auth.extra?.tenant) throw new InvalidTokenError('User grant binding is invalid');
+    if (!actual.scopes.includes(requiredScope)) throw new InvalidScopeError('This operation requires a separate docs:read docs:write authorization');
     const grant = this.grant(String(actual.extra!.grantId), actual.clientId, actual.resource!.href);
+    this.validateLarkScopes(grant.tokens, actual.scopes);
     const rejected = rejectedAccess !== undefined && grant.tokens.accessToken === rejectedAccess;
     if (!rejected && grant.tokens.expiresAt > Date.now() + MINUTE) return grant.tokens;
     if (!grant.tokens.refreshToken || (grant.tokens.refreshExpiresAt !== undefined && grant.tokens.refreshExpiresAt <= Date.now())) {
@@ -407,7 +427,10 @@ export class DocsOAuthProvider implements OAuthServerProvider {
     }
     try {
       const refreshed = await this.lark.refreshTokens(grant.tokens);
-      this.validateLarkTokens(refreshed);
+      // Omitted scope on refresh means unchanged upstream permissions, not a
+      // reason to forget a previously explicit scope restriction.
+      if (refreshed.scopes === undefined && grant.tokens.scopes !== undefined) refreshed.scopes = [...grant.tokens.scopes];
+      this.validateLarkTokens(refreshed, grant.scopes);
       const identity = await this.lark.identity(refreshed);
       if (identity.openId !== grant.identity.openId || identity.tenantKey !== grant.identity.tenantKey) throw new AccessDeniedError('Refreshed user identity changed');
       this.allowedIdentity(identity, false);
@@ -422,14 +445,18 @@ export class DocsOAuthProvider implements OAuthServerProvider {
     }
   }
 
-  async withLarkToken<T>(auth: AuthInfo, operation: (tokens: LarkTokens) => Promise<T>): Promise<T> {
+  async withLarkToken<T>(auth: AuthInfo, operation: (tokens: LarkTokens) => Promise<T>, options: { requiredScope?: 'docs:read' | 'docs:write'; retryUnauthorized?: boolean } = {}): Promise<T> {
     const actual = await this.verifyAccessToken(auth.token);
     const id = String(actual.extra!.grantId);
-    const tokens = await this.locked(id, () => this.userTokens(auth));
+    const requiredScope = options.requiredScope ?? READ_SCOPE;
+    const tokens = await this.locked(id, () => this.userTokens(auth, requiredScope));
     try { return await operation(tokens); }
     catch (error) {
-      if (!(error && typeof error === 'object' && 'kind' in error && error.kind === 'unauthorized')) throw error;
-      const refreshed = await this.locked(id, () => this.userTokens(auth, tokens.accessToken));
+      // A write may have reached Lark even when its response is lost. Never replay it,
+      // including an unauthorized response; refresh is allowed only before dispatch.
+      if (requiredScope === WRITE_SCOPE || options.retryUnauthorized === false
+        || !(error && typeof error === 'object' && 'kind' in error && error.kind === 'unauthorized')) throw error;
+      const refreshed = await this.locked(id, () => this.userTokens(auth, requiredScope, tokens.accessToken));
       return operation(refreshed);
     }
   }
