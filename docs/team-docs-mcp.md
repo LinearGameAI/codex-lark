@@ -10,6 +10,8 @@
 
 真实用户已完成新增 OAuth，并用专门新建的测试文档完成“创建 → 追加 → 按 revision 修改文本块 → 回读”全链路验证，未修改现有业务文档、未记录正文。测试文档保留在该成员个人空间，标题含“MCP 写入功能验证（测试文档，可删除）”，可由本人删除；验证客户端已发起临时 grant 撤销，不作为任何成员的长期共享登录。
 
+同日追加 VS Code CIMD 兼容修复，最新发布目录为 `docs-20261208-cimd-vscode`。145 项常规测试、7 项真实 Chrome 测试、类型检查与构建通过；实例上验证官方 VS Code 元数据获取与校验成功，公网以该客户端 ID 请求 `docs:read docs:write` 返回读写同意页（200），不再因客户端额外声明 device-code 能力返回 `invalid_client`。这项探测不签发用户 grant；实际连接仍需成员本人完成 OAuth。
+
 源码仓库现为 [LinearGameAI/codex-lark](https://github.com/LinearGameAI/codex-lark)，迁移保留历史及原公开可见性；原个人仓库链接由 GitHub 重定向。
 
 源码仍由本仓库维护，但文档服务是独立进程，不是 Lark 机器人内的共享管理员工具：
@@ -69,6 +71,8 @@ codex mcp login yoroll-lark-docs --scopes docs:read,docs:write
 其他客户端需能请求上述 MCP scopes，可由客户端自动发现，也可在其提供的 Scope 字段配置；以授权页显示的实际权限为准。若重新连接仍只能申请只读，则继续只读，不能通过手工篡改临时授权/回调链接绕过同意流程。成员操作说明见[使用指南](./mcp-user-guide.md#需要-ai-新建或编辑文档)。
 
 客户端兼容 DCR（动态客户端注册）与受许可 origin 的 CIMD（客户端元数据文档）。常见公网客户端 origin 默认包含 Claude、ChatGPT、Cursor、VS Code Web；原生客户端支持字面 loopback 主机和动态回调端口，仍严格绑定本次实际回调、客户端、PKCE 和资源。不要为此放开任意公网 redirect 或 CIMD 地址。
+
+VS Code 的公开 CIMD 文档为 `https://vscode.dev/oauth/client-metadata.json`，其 `grant_types` 还声明 device-code 能力。CIMD 描述的是客户端的能力集合：服务要求支持 `authorization_code`，仅保留自身支持的 `authorization_code` / `refresh_token`，再严格校验并缓存；不会因此开放 device-code 登录或换票。DCR 仍拒绝申请不支持的 grant。不要为了兼容而跳过客户端 ID、公开域名、响应大小、回调来源、认证方式或 PKCE 校验。
 
 不要把单个人的 MCP 登录配置到多人共用的机器人运行账号中。团队成员应在自己的 AI 客户端分别授权；若要让群机器人代表不同成员调用，必须先实现按发送者隔离的凭据路由，不能共用一个人的身份。
 

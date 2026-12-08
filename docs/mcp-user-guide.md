@@ -214,6 +214,7 @@ codex mcp login yoroll-lark-docs --scopes docs:read,docs:write
 | 直接在浏览器打开 MCP 地址显示 401 或 405 | MCP 地址不是普通网页。在 AI 的 MCP/连接器设置中添加并登录，不要据此判断服务故障。 |
 | 提示应用未开放、账号不允许或授权被拒绝 | 确认登录的是自己的公司 Lark 账号；联系团队管理员检查应用可用范围及账号所属团队。普通成员不需要自己创建应用。 |
 | 提示 `invalid_scope` 或 scope 不匹配 | 只读连接填 `docs:read`；写连接同时填 `docs:read docs:write`，不能只填 `docs:write`。不要把 Lark 开发者后台的上游权限名填进这里。 |
+| VS Code 提示 `invalid_client` / `Client metadata could not be verified` | 先联系维护者检查 CIMD 客户端元数据兼容性；这发生在 Lark 登录前，不是文档权限问题。修复后从客户端重新发起连接，不要修改回调地址或分发共享 Token。 |
 | 连接成功，但文档返回 `forbidden` | 先确认本人能在 Lark 阅读或编辑该文档；请文档所有者授予相应权限。仍失败时联系维护者检查接口权限或平台安全限制。重复登录不能替代文档授权。 |
 | 后台已加写权限，但没有写工具 | 当前连接可能仍是只读授权；确认服务已发布写版本，让客户端显式请求 `docs:read docs:write` 并重新 OAuth。 |
 | 更新返回 `revision_conflict` | 重新读取目标块和最新 revision，确认其他人的修改后再生成新更新；不要强制覆盖。 |

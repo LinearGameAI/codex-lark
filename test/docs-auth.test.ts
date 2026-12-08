@@ -45,7 +45,7 @@ class FakeLark implements DocsLarkClient {
   }
 }
 
-async function fixture(t: TestContext, bootstrap = false) {
+async function fixture(t: TestContext, bootstrap = false, loadMetadata?: (url: URL) => Promise<unknown>) {
   const temporary = await mkdtemp(join(tmpdir(), 'docs-auth-'));
   const directory = await realpath(temporary); const key = randomBytes(32);
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -56,7 +56,7 @@ async function fixture(t: TestContext, bootstrap = false) {
     allowedRedirectOrigins: new Set(['https://client.example']), allowedMetadataOrigins: new Set(['https://metadata.example', 'https://127.0.0.1']),
   };
   const store = new DocsStore(config.statePath, key); t.after(() => store.close());
-  const lark = new FakeLark(); const provider = new DocsOAuthProvider(config, store, lark);
+  const lark = new FakeLark(); const provider = new DocsOAuthProvider(config, store, lark, loadMetadata);
   const app = express();
   app.use(mcpAuthRouter({ provider, issuerUrl: config.publicUrl, resourceServerUrl: config.resourceUrl, scopesSupported: ['docs:read', 'docs:write'],
     authorizationOptions: { rateLimit: false }, tokenOptions: { rateLimit: false }, clientRegistrationOptions: { rateLimit: false }, revocationOptions: { rateLimit: false } }));
@@ -209,6 +209,94 @@ test('伪造callback与非公共/未许可CIMD不能读取用户身份，DCR仅�
   await assert.rejects(async () => f.provider.clientsStore.getClient('https://127.0.0.1/client.json'), /verified/i);
   const response = await f.request('/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ redirect_uris: client.redirect_uris, token_endpoint_auth_method: 'client_secret_post' }) });
   assert.equal(response.status, 400);
+});
+
+// Public https://vscode.dev/oauth/client-metadata.json shape. A CIMD describes
+// the native client's capabilities across servers, including device_code.
+const vscodeMetadata = {
+  client_id: 'https://vscode.dev/oauth/client-metadata.json', client_name: 'Visual Studio Code',
+  client_uri: 'https://vscode.dev/product', application_type: 'native', token_endpoint_auth_method: 'none',
+  grant_types: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code'],
+  response_types: ['code'], redirect_uris: ['http://127.0.0.1:33418/', 'https://vscode.dev/redirect'],
+};
+
+test('VSCode CIMD额外声明device grant不妨碍授权码读写流程，缓存仅保存服务支持的交集', async t => {
+  let loads = 0;
+  const f = await fixture(t, false, async url => {
+    assert.equal(url.href, vscodeMetadata.client_id); loads++;
+    return structuredClone(vscodeMetadata);
+  });
+  f.config.allowedMetadataOrigins.add('https://vscode.dev');
+  f.config.allowedRedirectOrigins.add('https://vscode.dev');
+  const client = await f.provider.clientsStore.getClient(vscodeMetadata.client_id);
+  assert.ok(client);
+  assert.deepEqual(client.grant_types, ['authorization_code', 'refresh_token']);
+  assert.equal(client.client_id, vscodeMetadata.client_id);
+  assert.deepEqual(client.redirect_uris, vscodeMetadata.redirect_uris);
+  assert.deepEqual(f.store.get<OAuthClientInformationFull>('metadata-clients', vscodeMetadata.client_id)?.grant_types, ['authorization_code', 'refresh_token']);
+  assert.deepEqual(await f.provider.clientsStore.getClient(vscodeMetadata.client_id), client);
+  assert.equal(loads, 1);
+  const actual = { ...client, redirect_uris: ['http://127.0.0.1:45678/'] };
+  const flow = await f.authorize(actual, 'alice', undefined, 'docs:read docs:write');
+  assert.equal((await f.exchange(actual, flow.code, 'b'.repeat(43))).status, 400, 'CIMD不绕过PKCE');
+  assert.equal((await f.exchange(client, flow.code)).status, 400, '授权码绑定实际loopback端口');
+  const other = await f.register('different client');
+  assert.equal((await f.exchange(other, flow.code)).status, 400, '其他客户端不能换取CIMD授权码');
+  const exchanged = await f.exchange(actual, flow.code);
+  assert.equal(exchanged.status, 200);
+  const tokens = await exchanged.json() as OAuthTokens;
+  assert.equal(tokens.scope, 'docs:read docs:write');
+  const auth = await f.provider.verifyAccessToken(tokens.access_token);
+  assert.equal(auth.clientId, vscodeMetadata.client_id);
+  assert.equal(auth.extra?.user, 'alice');
+  assert.equal(await f.provider.withLarkToken(auth, async value => value.accessToken, { requiredScope: 'docs:write' }), 'lark-access:alice');
+  const refreshed = await f.request('/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', client_id: client.client_id, refresh_token: tokens.refresh_token!, resource: f.config.resourceUrl.href }) });
+  assert.equal(refreshed.status, 200);
+  const device = await f.request('/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:device_code', client_id: client.client_id, device_code: 'unsupported' }) });
+  assert.equal(device.status, 400);
+  assert.equal((await device.json()).error, 'unsupported_grant_type');
+  assert.equal(loads, 1, '同意、回调、换票及刷新使用规范化缓存，不重复请求元数据');
+});
+
+test('CIMD必须支持授权码，缺省按标准授权码处理，DCR仍拒绝同一额外grant集合', async t => {
+  let grants: string[] | undefined;
+  const f = await fixture(t, false, async () => ({ ...vscodeMetadata, grant_types: grants }));
+  f.config.allowedMetadataOrigins.add('https://vscode.dev');
+  f.config.allowedRedirectOrigins.add('https://vscode.dev');
+  for (const value of [[], ['refresh_token'], ['urn:ietf:params:oauth:grant-type:device_code']]) {
+    grants = value;
+    await assert.rejects(async () => f.provider.clientsStore.getClient(vscodeMetadata.client_id), /verified/i);
+    assert.equal(f.store.get('metadata-clients', vscodeMetadata.client_id), undefined);
+  }
+  grants = undefined;
+  assert.deepEqual((await f.provider.clientsStore.getClient(vscodeMetadata.client_id))?.grant_types, ['authorization_code']);
+  const dcr = await f.request('/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ redirect_uris: vscodeMetadata.redirect_uris, grant_types: vscodeMetadata.grant_types,
+      response_types: vscodeMetadata.response_types, token_endpoint_auth_method: 'none' }) });
+  assert.equal(dcr.status, 400);
+  assert.equal((await dcr.json()).error, 'invalid_client_metadata');
+});
+
+test('CIMD能力交集不放宽client身份、回调、认证方式、secret或scope校验', async t => {
+  let override: Record<string, unknown> = {};
+  const f = await fixture(t, false, async () => ({ ...vscodeMetadata, ...override }));
+  f.config.allowedMetadataOrigins.add('https://vscode.dev');
+  f.config.allowedRedirectOrigins.add('https://vscode.dev');
+  for (const value of [
+    { client_id: 'https://vscode.dev/not-the-requested-client.json' },
+    { redirect_uris: ['https://attacker.example/callback'] },
+    { token_endpoint_auth_method: 'client_secret_post' },
+    { client_secret: 'test-secret-must-be-rejected' },
+    { scope: 'docs:read arbitrary:write' },
+    { response_types: ['token'] },
+  ]) {
+    override = value;
+    await assert.rejects(async () => f.provider.clientsStore.getClient(vscodeMetadata.client_id), /verified/i);
+    assert.equal(f.store.get('metadata-clients', vscodeMetadata.client_id), undefined);
+    assert.equal(f.lark.exchangeCalls, 0);
+  }
 });
 
 test('OAuth客户端和用户grant可加密持久化后恢复，不向客户端暴露上游凭据', async t => {

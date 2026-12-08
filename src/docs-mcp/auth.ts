@@ -93,7 +93,7 @@ export class DocsOAuthProvider implements OAuthServerProvider {
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly cookieOptions = { httpOnly: true, secure: true, sameSite: 'lax' as const, path: '/' };
 
-  constructor(config: DocsServiceConfig, store: DocsStore, lark: DocsLarkClient) {
+  constructor(config: DocsServiceConfig, store: DocsStore, lark: DocsLarkClient, loadMetadata: (url: URL) => Promise<unknown> = metadataDocument) {
     this.config = config; this.store = store; this.lark = lark;
     this.clientsStore = {
       getClient: async clientId => {
@@ -104,9 +104,16 @@ export class DocsOAuthProvider implements OAuthServerProvider {
           const cached = store.get<OAuthClientInformationFull>('metadata-clients', clientId);
           if (cached) { this.validateClient(cached); return cached; }
           try {
-            const parsed = OAuthClientInformationFullSchema.parse(await metadataDocument(url));
+            const parsed = OAuthClientInformationFullSchema.parse(await loadMetadata(url));
             if (parsed.client_id !== clientId) throw new InvalidClientError('Client metadata identity mismatch');
-            const client = this.validateClient(parsed);
+            // A public CIMD describes all grants the client supports, not only
+            // this server's grants (VS Code also advertises device_code).
+            // Intersect capabilities here; DCR remains strictly validated below.
+            const grantTypes = parsed.grant_types ?? ['authorization_code'];
+            if (!grantTypes.includes('authorization_code')) throw new InvalidClientMetadataError('Authorization-code support is required');
+            const client = this.validateClient({ ...parsed,
+              grant_types: grantTypes.filter(type => ['authorization_code', 'refresh_token'].includes(type)),
+            });
             store.set('metadata-clients', clientId, client, Date.now() + HOUR);
             return client;
           } catch { throw new InvalidClientError('Client metadata could not be verified'); }
