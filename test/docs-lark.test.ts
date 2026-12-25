@@ -24,7 +24,7 @@ function kind(expected: string, code?: number) {
     && (code === undefined || error.code === code) && !error.message.includes('upstream-secret');
 }
 function docResponses(documentId = 'Document123', content = '正文') {
-  return [json({ code: 0, data: { document: { document_id: documentId, title: '标题' } } }), json({ code: 0, data: { content } })];
+  return [json({ code: 0, data: { document: { document_id: documentId, title: '标题' } } }), json({ code: 0, data: { content } }), json({ items: [], has_more: false })];
 }
 
 test('授权链接使用所属平台官方Accounts域名、PKCE S256和最小只读scope', () => {
@@ -108,16 +108,16 @@ test('userinfo每次使用调用者用户token，无租户或应用token回退',
 test('docx只向固定OpenAPI源发送GET，忽略用户URL中的查询和fragment', async () => {
   const { client, calls } = fixture(docResponses());
   assert.deepEqual(await client.readDocument(token, { url: 'https://acme.larksuite.com/docx/Document123?from=share#secret' }), { documentId: 'Document123', type: 'docx', title: '标题', content: '正文', truncated: false });
-  assert.deepEqual(calls.map(call => call.url), ['https://open.larksuite.com/open-apis/docx/v1/documents/Document123', 'https://open.larksuite.com/open-apis/docx/v1/documents/Document123/raw_content']);
+  assert.deepEqual(calls.map(call => call.url), ['https://open.larksuite.com/open-apis/docx/v1/documents/Document123', 'https://open.larksuite.com/open-apis/docx/v1/documents/Document123/raw_content', 'https://open.larksuite.com/open-apis/docx/v1/documents/Document123/blocks?page_size=100']);
   assert.ok(calls.every(call => new Headers(call.init.headers).get('authorization') === 'Bearer user-A-access'));
 });
 
-test('Wiki先按用户身份解析obj_token，仅docx可进入文档读取', async () => {
+test('Wiki先按用户身份解析obj_token，拒绝不支持的对象类型', async () => {
   const { client, calls } = fixture([json({ code: 0, data: { node: { obj_type: 'docx', obj_token: 'Document123' } } }), ...docResponses()], 'feishu');
   assert.equal((await client.readDocument(token, { url: 'https://acme.feishu.cn/wiki/WikiToken/' })).content, '正文');
   assert.equal(calls[0]!.url, 'https://open.feishu.cn/open-apis/wiki/v2/spaces/get_node?token=WikiToken');
   assert.ok(calls.every(call => call.url.startsWith('https://open.feishu.cn/open-apis/')));
-  for (const type of ['sheet', 'bitable', 'file', 'doc']) {
+  for (const type of ['bitable', 'file', 'doc']) {
     const nonDoc = fixture([json({ code: 0, data: { node: { obj_type: type, obj_token: 'Document123' } } })]);
     await assert.rejects(nonDoc.client.readDocument(token, { url: 'https://acme.larksuite.com/wiki/Wiki123' }), kind('unsupported_document'));
     assert.equal(nonDoc.calls.length, 1);
@@ -154,7 +154,7 @@ test('拒绝伪域名、跨平台、credentials/ports、任意路径和编码穿
     'https://open.jp.larksuite.com/wiki/wiki-token', 'https://accounts.jp.larksuite.com/wiki/wiki-token',
     'https://www.jp.larksuite.com/wiki/wiki-token',
   ]) await assert.rejects(client.readDocument(token, { url }), kind('invalid_request'));
-  for (const type of ['sheet', 'base', 'file', 'doc']) await assert.rejects(client.readDocument(token, { url: `https://acme.larksuite.com/${type}/Token123` }), kind('unsupported_document'));
+  for (const type of ['base', 'file', 'doc']) await assert.rejects(client.readDocument(token, { url: `https://acme.larksuite.com/${type}/Token123` }), kind('unsupported_document'));
   assert.equal(calls.length, 0);
 });
 
@@ -400,4 +400,126 @@ test('同文档跨用户修改在本进程串行，前一提交后后一旧版�
   release(); await first; await checked;
   assert.deepEqual(calls.map(call => call.method), ['GET', 'GET', 'PATCH', 'GET']);
   assert.equal(calls[3]!.token, 'Bearer user-B-access');
+});
+
+const book = () => json({ data: { spreadsheet: { token: 'Book', title: '清单' } } });
+const tab = (sheet_id: string, rows = 2) => ({ sheet_id, title: sheet_id, grid_properties: { row_count: rows, column_count: 27 } });
+const values = (...rows: unknown[]) => json({ data: { valueRange: { values: rows } } });
+
+test('电子表格使用本人只读权限，按行分批读取多个工作表，保留空列和显示值', async () => {
+  const { client, calls } = fixture([book(), json({ sheets: [tab('A', 371), tab('B')] }),
+    values(['名称', null, '数量'], ['甲', false, 0]), values(['末行']), values([[{ text: '链接', link: 'https://example.org' }]])]);
+  const result = await client.readDocument(token, { url: 'https://team.larksuite.com/sheets/Book?from=share' });
+  assert.deepEqual(result, { type: 'sheet', title: '清单', documentId: 'Book', truncated: false,
+    content: '【A】(sheet=A)\n1\t名称\t\t数量\n2\t甲\tfalse\t0\n371\t末行\n\n【B】(sheet=B)\n1\t链接 (https://example.org)' });
+  assert.ok(calls[2]!.url.includes('/values/A!A1:AA370?'));
+  assert.ok(calls[3]!.url.includes('/values/A!A371:AA371?'));
+  assert.ok(calls.every(c => c.url.startsWith('https://open.larksuite.com/open-apis/sheets/') && c.init.method === 'GET'
+    && new Headers(c.init.headers).get('authorization') === 'Bearer user-A-access'));
+  assert.ok(new URL(client.authorizationUrl('state', challenge)).searchParams.get('scope')!.split(' ').includes('sheets:spreadsheet:readonly'));
+});
+
+test('Wiki 表格只读指定工作表，字符截断不拆分 emoji，停止后续请求', async () => {
+  const { client, calls } = fixture([json({ node: { obj_type: 'sheet', obj_token: 'Book' } }), book(),
+    json({ sheets: [tab('A'), tab('B', 5000)] }), values(['😀末尾'])], 'feishu');
+  const result = await client.readDocument(token, { url: 'https://team.feishu.cn/wiki/W?sheet=B', maxChars: [...'【B】(sheet=B)\n1\t😀'].length });
+  assert.equal(result.truncated, true);
+  assert.equal(result.content, '【B】(sheet=B)\n1\t😀\n\n[内容已截断]');
+  assert.equal(calls.length, 4);
+  assert.ok(calls[3]!.url.includes('/Book/values/B!'));
+});
+
+test('分页查找内嵌 Sheet，保留正文、失败提示和后续可读表格', async () => {
+  const { client, calls } = fixture([json({ document: { title: '标题', revision_id: 7 } }), json({ content: '正文' }),
+    json({ items: [{ block_type: 2 }], has_more: true, page_token: 'next&x' }),
+    json({ items: ['Denied_A', 'Book_B'].map(token => ({ block_id: "Block", block_type: 30, sheet: { token } })), has_more: false }),
+    json({ code: 99991672, msg: 'upstream-secret' }, 403), json({ sheets: [tab('A'), tab('B')] }), values([null, '乙'])]);
+  const result = await client.readDocument(token, { url: 'https://team.larksuite.com/docx/Doc' });
+  assert.equal(result.content, '正文\n\n[内嵌表格 1]\n[表格读取失败，forbidden]\n\n[内嵌表格 2]\n【B】(sheet=B)\n1\t\t乙\n\n[内容已截断]');
+  assert.equal(result.truncated, true);
+  assert.match(calls[3]!.url, /document_revision_id=7&page_token=next%26x/);
+  assert.match(calls[6]!.url, /Book\/values\/B!/);
+});
+
+test('表格链接不能用于文档写入，非法工作表选择器、越权和未知 ID 不回退', async () => {
+  const url = 'https://team.larksuite.com/sheets/Book';
+  const f = fixture([]);
+  for (const query of ['?sheet=..%2Fbad', '?sheet=A&sheet=B']) await assert.rejects(f.client.readDocument(token, { url: url + query }), kind('invalid_request'));
+  await assert.rejects(f.client.appendDocument(token, { document: url, text: 'x' }), kind('unsupported_document'));
+  assert.equal(f.calls.length, 0);
+  const wiki = fixture([json({ node: { obj_type: 'sheet', obj_token: 'Book' } })]);
+  await assert.rejects(wiki.client.appendDocument(token, { document: 'https://team.larksuite.com/wiki/W', text: 'x' }), kind('unsupported_document'));
+  assert.equal(wiki.calls.length, 1);
+  const missing = fixture([book(), json({ sheets: [tab('A')] })]);
+  await assert.rejects(missing.client.readDocument(token, { url: url + '?sheet=B' }), kind('not_found'));
+  const denied = fixture([json({ code: 99991672 }, 403)]);
+  await assert.rejects(denied.client.readDocument(token, { url }), kind('forbidden'));
+  assert.equal(denied.calls.length, 1);
+});
+
+test('超大空表按请求上限停止并标记截断，禁止无限读取', async () => {
+  const { client, calls } = fixture([book(), json({ sheets: [tab('A', 50000)] }), ...Array.from({ length: 38 }, () => values())]);
+  const result = await client.readDocument(token, { url: 'https://team.larksuite.com/sheets/Book' });
+  assert.equal(result.truncated, true);
+  assert.equal(calls.length, 40);
+});
+
+const edit = { url: 'https://team.larksuite.com/sheets/Book?sheet=A', spreadsheetToken: 'Book',
+  sheetId: 'A', expectedRevision: 7, range: 'B2:C3', values: [['完成', 0], [true, '乙']] };
+const beforeEdit = () => json({ data: { spreadsheetToken: 'Book', revision: 7, valueRange: { values: [['旧值']] } } });
+const afterEdit = () => json({ data: { spreadsheetToken: 'Book', updatedRange: 'A!B2:C3', updatedCells: 4, revision: 8 } });
+
+test('独立 Sheet 和 Wiki 表格核对版本后只用本人身份发送一次 PUT', async () => {
+  for (const wiki of [true, false]) {
+    const f = fixture([...(wiki ? [json({ node: { obj_type: 'sheet', obj_token: 'Book' } })] : []), beforeEdit(), afterEdit()]);
+    const result = await f.client.updateSheetRange(token, { ...edit, url: wiki ? 'https://team.larksuite.com/wiki/Node' : edit.url });
+    assert.deepEqual(result, { sheetId: 'A', range: 'B2:C3', updatedCells: 4, revisionId: 8 });
+    const put = f.calls.at(-1)!;
+    assert.equal(put.url, 'https://open.larksuite.com/open-apis/sheets/v2/spreadsheets/Book/values');
+    assert.equal(put.init.method, 'PUT');
+    assert.deepEqual(JSON.parse(String(put.init.body)), { valueRange: { range: 'A!B2:C3', values: edit.values } });
+    assert.ok(f.calls.every(c => new Headers(c.init.headers).get('authorization') === 'Bearer user-A-access'));
+    assert.equal(f.calls.filter(c => c.init.method !== 'GET').length, 1);
+  }
+});
+
+test('内嵌表格从读取结果取得定位信息，写前检查原文档块与工作表绑定', async () => {
+  const url = 'https://team.larksuite.com/docx/Doc';
+  const block = { block_type: 30, block_id: 'Block', sheet: { token: 'Book_A' } };
+  const f = fixture([json({ document: { title: '正文' } }), json({ content: '' }), json({ items: [block], has_more: false }),
+    json({ sheets: [tab('A')] }), beforeEdit(), json({ block }), beforeEdit(),
+    json({ updatedRange: 'A!B2:B2', updatedCells: 1 })]);
+  const doc = await f.client.readDocument(token, { url });
+  assert.deepEqual(doc.sheets, [{ blockId: 'Block', sheetId: 'A', spreadsheetToken: 'Book', revisionId: 7 }]);
+  const input = { ...edit, url, blockId: 'Block', range: 'B2', values: [['已完成']] };
+  await f.client.updateSheetRange(token, input);
+  assert.ok(f.calls[5]!.url.endsWith('/documents/Doc/blocks/Block'));
+  const replaced = fixture([json({ block: { ...block, sheet: { token: 'Other_A' } } })]);
+  await assert.rejects(replaced.client.updateSheetRange(token, input), kind('revision_conflict'));
+  assert.equal(replaced.calls.length, 1);
+  const ambiguous = fixture([json({ block: { ...block, sheet: { token: 'Book_X_A' } } })]);
+  await assert.rejects(ambiguous.client.updateSheetRange(token, { ...input, sheetId: 'X_A' }), kind('revision_conflict'));
+  assert.equal(ambiguous.calls.length, 1);
+});
+
+test('拒绝跨工作表、非法区域、尺寸不符、超限、非标量及过期版本', async () => {
+  const f = fixture([]);
+  for (const change of [{ range: 'A!B2:C3' }, { range: 'A0:B1' }, { range: 'A1:C2' }, { range: 'A1:Z999' },
+    { range: 'C3:B2' }, { sheetId: 'B' }, { spreadsheetToken: 'Other' }, { blockId: 'Block' },
+    { values: [['1', '2'], ['3']] }, { values: [[NaN, 1], [2, 3]] }, { values: [[{ type: 'formula' }, 1], [2, 3]] }]) {
+    await assert.rejects(f.client.updateSheetRange(token, { ...edit, ...change } as typeof edit), kind('invalid_request'));
+  }
+  assert.equal(f.calls.length, 0);
+  const stale = fixture([beforeEdit()]);
+  await assert.rejects(stale.client.updateSheetRange(token, { ...edit, expectedRevision: 6 }), kind('revision_conflict'));
+  assert.equal(stale.calls.length, 1);
+});
+
+test('表格权限拒绝不重试，写入回执不匹配提示可能已生效', async () => {
+  for (const response of [json({ updatedCells: 4, updatedRange: 'A!A1:B2' }), json({}, 500), json({}, 403)]) {
+    const f = fixture([beforeEdit(), response]);
+    await assert.rejects(f.client.updateSheetRange(token, edit), e => e instanceof DocsUpstreamError &&
+      (response.status === 403 ? e.kind === 'forbidden' : e.writeMayHaveApplied));
+    assert.equal(f.calls.length, 2);
+  }
 });

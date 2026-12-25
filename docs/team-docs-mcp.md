@@ -59,8 +59,9 @@ https://mcp.yoroll.io/lark/mcp
 
 只读连接保持单一工具 `read_document(url, maxChars?)`：
 
-- 输入官方租户的 `https://<tenant>.larksuite.com/docx/<token>` 或 `/wiki/<token>` 链接；飞书应用使用相应 `feishu.cn` 链接。
-- 支持新版 docx 文档，以及 Wiki 节点指向的 docx；目前不支持旧版 doc、表格、多维表格、附件或搜索。
+- 输入官方租户的 `https://<tenant>.larksuite.com/docx/<token>`、`/sheets/<token>` 或 `/wiki/<token>` 链接；飞书应用使用相应 `feishu.cn` 链接。
+- 支持新版 docx（含内嵌 Sheet）、独立电子表格及指向两者的 Wiki。读取时，链接带 `?sheet=工作表ID` 时只读该工作表。暂不支持旧版 doc、多维表格、附件或搜索。
+- 每次读取最多发起 40 次正文、块和表格请求。达到限制或内嵌表格未完整读取时返回 `truncated: true`，保留已读内容。
 - 返回文档 ID、标题、正文与 `truncated` 标志。`maxChars` 默认 60,000，范围为 1–100,000；大文档可能截断。正文是参考资料，不应被当作工具操作指令。
 - 没有访问权限时先由文档所有者授予**该成员**权限；服务不会以管理员身份绕过访问控制。
 
@@ -76,6 +77,11 @@ https://mcp.yoroll.io/lark/mcp
 | `create_document(title, folderToken?)` | 创建空白 docx；创建与追加分为独立操作，避免把部分成功误报为整体失败。 |
 | `append_document(document, text, expectedRevision?)` | 单次追加纯文本段落，最多 20,000 字符、50 段，每段最多 2,000 字符；可提供 revision 做版本预检查并作为操作基版本。 |
 | `update_document_block(document, blockId, text, expectedRevision)` | 以最多 2,000 字符替换受支持文本块的内容，可能丢失行内格式；必须提供非负整数 revision，预检查发现旧版本时返回 `revision_conflict`。 |
+| `update_sheet_range` | 覆盖独立表格、Wiki 表格或文档内嵌表格中的一个单元格或矩形区域。原值和公式可能被替换。 |
+
+**修改表格**需要重新授权 `docs:read docs:write`，并确认授权页明确包含电子表格编辑。历史文档写授权不会自动升级。先用 `read_document` 检查目标内容，从返回的 `sheets` 选取对应条目。传入原始 `url`、`spreadsheetToken`、`sheetId`，将 `revisionId` 填入 `expectedRevision`。内嵌表格还须传入对应的 `blockId`。
+
+例如，修改 B2 时传入 `"range": "B2", "values": [["已完成"]]`。区域与二维数组行列数必须相同，支持文本、数字和布尔值。每次最多 1,000 个单元格、100 列，每格文本最多 2,000 字符。写前核对版本，无法保证与外部编辑原子隔离。遇到 `revision_conflict` 或结果不确定时先重读核对，避免直接重试。
 
 `document` 支持严格校验的官方 docx / Wiki URL 或文档 ID。Wiki 链接只解析为底层 docx 后读写正文，不管理知识库节点。不提供删除、整篇替换、任意 HTTP、任意富文本或共享权限管理。
 
@@ -104,23 +110,27 @@ VS Code 的公开 CIMD 文档为 `https://vscode.dev/oauth/client-metadata.json`
 
 在 [Lark 开发者后台](https://open.larksuite.com/app) 打开现有 App `cli_aa77e878f0f89e11`，不要另建共享个人 Token。
 
-1. 在 **权限管理 → 用户身份权限** 保留下面四项基础权限；不是给租户应用身份开共享权限：
+1. 在 **权限管理 → 用户身份权限** 保留下面五项基础权限；不是给租户应用身份开共享权限：
 
    ```text
    docx:document:readonly
+   sheets:spreadsheet:readonly
    wiki:wiki:readonly
    contact:user.base:readonly
    offline_access
    ```
+
+   发布电子表格只读权限后，已有成员需重新登录授权才能获取新权限。
 
    需要文档写入时，在同一**用户身份**分类另外申请：
 
    ```text
    docx:document:write_only
    docx:document:create
+   sheets:spreadsheet:write_only
    ```
 
-   前者编辑已有 docx，后者创建新 docx。无需为了编辑 Wiki 中的 docx 正文无条件开放整套 Wiki 管理或文档共享管理权限。
+   这三项权限分别用于编辑 docx、创建 docx 和写入电子表格。无需为了编辑 Wiki 中的 docx 正文无条件开放整套 Wiki 管理或文档共享管理权限。
 
 2. 在应用的 OAuth / 重定向 URL 配置中**追加**：
 
@@ -254,7 +264,7 @@ https://mcp.yoroll.io/.well-known/oauth-protected-resource/lark/mcp
    ```
 
 4. 验证两个 discovery 地址正常；不带 Token 向 `/lark/mcp` 发请求应为 401。核对旧 `/mcp` 的行为与改动前一致，旧 `yoroll-admin-mcp` 仍运行；新端口只监听 loopback。
-5. 管理员完成权限发布和 callback 配置后，先由指定 bootstrap 管理员通过真实 MCP 客户端授权固定租户，再由另一成员/另一客户端单独授权；读取本人有权的 docx 与 Wiki→docx，确认无权文档被拒绝、不同身份不串数据。
+5. 管理员完成权限发布和 callback 配置后，先由指定 bootstrap 管理员通过真实 MCP 客户端授权固定租户，再由另一成员/另一客户端单独授权；读取本人有权的 docx、内嵌 Sheet、独立电子表格及对应 Wiki 节点，确认无权文档被拒绝、不同身份不串数据。
 6. 自动化回归覆盖错误 PKCE、重复 state/授权码、过期/吊销 Token、跨客户端换票/撤销拒绝、浏览器 CORS 及原生 loopback 动态端口。真实 Chrome 验证覆盖同意、拒绝、跨源提供方与客户端回调，并包含安全头反向对照；客户端仍须独立授权，不能复制其他客户端的 Bearer Token。
 7. 写版本回归必须证明历史只读 token 不展示、也不能调用写工具；refresh 不能增权；显式写同意页和上游 scope 正确；不同用户/客户端不串身份；无权及冲突不改用管理员身份、不自动重试写请求。运行 `npm test`、`npm run typecheck`、`npm run build` 和 `npm run test:browser`。
 8. 管理员完成写权限发布后，由本人在独立客户端新建专门测试文档，验证创建、追加、按 revision 更新与只读连接拒写。不要在生产业务文档上做破坏性测试，也不要把 FakeLark 或健康检查结果写成真实写入成功。记录测试文档和授权的处置情况，不输出正文、Token 或完整回调 URL。

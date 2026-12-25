@@ -157,7 +157,7 @@ claude mcp add --transport http yoroll-lark-docs --scope user https://mcp.yoroll
 
 写功能的线上发布状态见[维护手册的状态说明](./team-docs-mcp.md#状态与边界)。服务地址不变，但需要满足以下条件：
 
-1. 团队管理员已为应用开通用户身份的 `docx:document:write_only`、`docx:document:create`，完成版本发布及必要审批，应用可用范围包含你。
+1. 团队管理员已为应用开通用户身份的 `docx:document:write_only`、`docx:document:create`、`sheets:spreadsheet:readonly` 和 `sheets:spreadsheet:write_only`，完成版本发布及必要审批，应用可用范围包含你。
 2. AI 客户端显式请求 **`docs:read docs:write`**，并由你重新完成 OAuth。旧只读登录、普通刷新或管理员在后台勾选权限都不会自动赋予写能力。
 3. 你本人对目标文档或创建位置有对应权限；只能阅读的文档仍不能编辑。
 
@@ -180,6 +180,11 @@ codex mcp login yoroll-lark-docs --scopes docs:read,docs:write
 | `create_document(title, folderToken?)` | 在本人有权使用的位置创建空白新版文档；未指定文件夹时使用个人默认位置，返回文档 ID。 |
 | `append_document(document, text, expectedRevision?)` | 以普通文本段落追加内容；可提供 revision 做写前版本预检查，并携带该操作基版本。 |
 | `update_document_block(document, blockId, text, expectedRevision)` | 更新指定文本块；先读取块和 revision，再用该 revision 预检查并作为操作基版本，不替换整篇文档。 |
+| `update_sheet_range` | 覆盖独立表格、Wiki 表格或文档内嵌表格中的一个单元格或矩形区域。原值和公式可能被替换。 |
+
+**修改表格**需要重新授权 `docs:read docs:write`，并确认授权页明确包含电子表格编辑。历史文档写授权不会自动升级。先用 `read_document` 检查目标内容，从返回的 `sheets` 选取对应条目。传入原始 `url`、`spreadsheetToken`、`sheetId`，将 `revisionId` 填入 `expectedRevision`。内嵌表格还须传入对应的 `blockId`。
+
+例如，修改 B2 时传入 `"range": "B2", "values": [["已完成"]]`。区域与二维数组行列数必须相同，支持文本、数字和布尔值。每次最多 1,000 个单元格、100 列，每格文本最多 2,000 字符。写前核对版本，无法保证与外部编辑原子隔离。遇到 `revision_conflict` 或结果不确定时先重读核对，避免直接重试。
 
 上述 `document` 可填写所属平台的 docx / Wiki 原始链接，或新建结果中的文档 ID；创建结果不承诺返回可点击链接。追加单次最多 20,000 个字符、50 个段落，每段最多 2,000 个字符；块更新文本最多 2,000 个字符。字符数按 Unicode 字符计算；整个 MCP 请求还受 64 KiB 大小限制，某些文本或 JSON 编码可能更早达到请求上限。超限会拒绝，不会静默截断。
 
@@ -207,11 +212,12 @@ codex mcp login yoroll-lark-docs --scopes docs:read,docs:write
 ## 可以访问什么
 
 - 当前服务接入的是团队的 **Lark 国际版**，支持官方 `larksuite.com` 租户链接，包括 `example.jp.larksuite.com` 这类地区域名。
-- 支持新版文档 `/docx/…`，以及知识库 `/wiki/…` 中指向新版文档的节点；只读指定文档，不会递归读取整个知识库。
+- 支持新版文档 `/docx/…`，独立电子表格 `/sheets/…` 和指向这两类内容的知识库节点 `/wiki/…`。文档中的内嵌电子表格按出现顺序附在正文后。
+- 表格链接带 `?sheet=工作表ID` 时只读该工作表，去掉该参数会依次读取各工作表。每行开头是原始行号，列之间用制表符分隔，省略空行。修改单元格需要新版写授权。若原有授权缺少表格权限，请在管理员发布权限后重新登录授权。
 - 只使用你的身份和原有文档权限，不会借用管理员或同事的账号；不需要为了此服务单独把每篇文档分享给机器人。
-- 当前不支持旧版文档、电子表格、多维表格、附件、图片识别或文档搜索。写工具仅在单独写授权后提供上述能力，不提供删除工具。
+- 当前不支持旧版文档、多维表格、附件、图片识别或文档搜索。写工具仅在单独写授权后提供上述能力，不提供删除工具。
 
-正文读取工具为 `read_document(url, maxChars?)`，默认返回最多 60,000 个正文字符，允许指定 1–100,000。若返回 `truncated: true`，说明没有拿到完整正文；可让 AI 指定更大的 `maxChars` 重新读取，仍超限时提供分章节文档。本工具没有从指定偏移继续读取的参数，不能把重复读取开头当成“读到了下一段”。
+正文读取工具为 `read_document(url, maxChars?)`，默认返回最多 60,000 个正文字符，允许指定 1–100,000。若返回 `truncated: true`，说明未读取全部内容。请先检查内嵌表格的错误提示。大表可单独提供具体工作表链接。如果是字符数超限，可让 AI 指定更大的 `maxChars` 重新读取，仍超限时提供分章节文档。本工具没有从指定偏移继续读取的参数，不能把重复读取开头当成“读到了下一段”。
 
 读取结果会交给你所使用的 AI 客户端处理，其会话记录按该客户端规则保存；本服务不跨成员缓存正文，也不会把一个成员的个人 Token 分配给其他成员。
 
@@ -228,7 +234,7 @@ codex mcp login yoroll-lark-docs --scopes docs:read,docs:write
 | 后台已加写权限，但没有写工具 | 当前连接可能仍是只读授权；确认服务已发布写版本，让客户端显式请求 `docs:read docs:write` 并重新 OAuth。 |
 | 更新返回 `revision_conflict` | 重新读取目标块和最新 revision，确认其他人的修改后再生成新更新；不要强制覆盖。 |
 | 返回 `writeMayHaveApplied: true`，或写请求超时/没有明确成功 | 写入可能已经生效。先核对文档或创建位置，再决定是否重新发起；不要盲目重试。 |
-| 返回 `unsupported_document` | 链接类型尚未支持；提供新版 docx 或 Wiki 中的 docx。 |
+| 返回 `unsupported_document` | 链接类型尚未支持；提供新版文档、电子表格或对应 Wiki 链接。 |
 | 返回 `invalid_request` 或 `not_found` | 重新复制公司 Lark 的原始文档链接，确认没有截断且文档未被删除；不要手工替换地区域名或文档 token。 |
 | 返回 `response_too_large` 或正文被截断 | 使用较短或分章节文档。增加 `maxChars` 不会解除上游响应大小限制；不要让 AI 声称已经读完未返回的内容。 |
 | `127.0.0.1` 回调无法连接 | 确认登录命令仍在运行，且浏览器与发起登录的客户端在同一台电脑。重新从客户端触发授权，不要复用别人或旧会话的回调链接。 |
