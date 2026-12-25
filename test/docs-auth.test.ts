@@ -38,6 +38,7 @@ class FakeLark implements DocsLarkClient {
   async createDocument(): Promise<never> { throw new Error('Auth fixture must not create documents'); }
   async getDocumentBlocks(): Promise<never> { throw new Error('Auth fixture must not read blocks'); }
   async appendDocument(): Promise<never> { throw new Error('Auth fixture must not append documents'); }
+  async updateSheetRange(): Promise<never> { throw new Error('不应修改表格'); }
   async updateDocumentBlock(): Promise<never> { throw new Error('Auth fixture must not update blocks'); }
   async readDocument(tokens: LarkTokens) {
     if (this.forbidden) throw { kind: 'forbidden' };
@@ -591,4 +592,26 @@ test('等待上游刷新期间撤销写授权，不复活grant也不派发写操
   await started; await f.provider.revokeToken(client, { token: tokens.access_token });
   release(); await checked;
   assert.equal(writes, 0); await assert.rejects(f.provider.verifyAccessToken(tokens.access_token), /revoked/i);
+});
+
+test('历史写授权、伪造标记和仅有文档写权限的用户均不能修改表格', async t => {
+  const f = await fixture(t); const client = await f.register();
+  for (const historical of [true, false]) {
+    f.lark.scopes = historical ? ['docx:document', 'sheets:spreadsheet:write_only'] : ['docx:document'];
+    const flow = await f.authorize(client, 'alice', undefined, 'docs:read docs:write');
+    const issued = await (await f.exchange(client, flow.code)).json() as OAuthTokens;
+    const auth = await f.provider.verifyAccessToken(issued.access_token);
+    if (historical) {
+      assert.equal(auth.extra?.sheetWrite, true);
+      const id = String(auth.extra!.grantId);
+      const grant = f.store.get<{ sheetConsent?: boolean; expiresAt: number }>('grants', id)!;
+      delete grant.sheetConsent;
+      f.store.set('grants', id, grant, grant.expiresAt);
+    }
+    assert.equal((await f.provider.verifyAccessToken(issued.access_token)).extra?.sheetWrite, undefined);
+    let writes = 0;
+    await assert.rejects(f.provider.withLarkToken({ ...auth, extra: { ...auth.extra, sheetWrite: true } }, async () => writes++, { sheetWrite: true }));
+    assert.equal(writes, 0);
+    assert.equal(await f.provider.withLarkToken(auth, async () => 'ok', { requiredScope: 'docs:write' }), 'ok');
+  }
 });

@@ -6,12 +6,18 @@ export type LarkTokens = {
   scopes?: string[];
 };
 export type LarkIdentity = { openId: string; tenantKey: string; name?: string };
+export type SheetTarget = { spreadsheetToken: string; sheetId: string; blockId?: string; revisionId: number };
+export type SheetUpdate = Omit<SheetTarget, 'revisionId'> & {
+  url: string; range: string; expectedRevision: number; values: (string | number | boolean)[][];
+};
+export type SheetUpdateResult = { sheetId: string; range: string; updatedCells: number; revisionId?: number };
 export type DocumentResult = {
   documentId: string;
-  type: 'docx';
+  type: 'docx' | 'sheet';
   title: string;
   content: string;
   truncated: boolean;
+  sheets?: SheetTarget[];
 };
 export type CreatedDocument = { documentId: string; title: string; revisionId: number };
 export type DocumentBlocks = {
@@ -27,6 +33,7 @@ export interface DocsLarkClient {
   refreshTokens(tokens: LarkTokens): Promise<LarkTokens>;
   identity(tokens: LarkTokens): Promise<LarkIdentity>;
   readDocument(tokens: LarkTokens, input: { url: string; maxChars?: number }): Promise<DocumentResult>;
+  updateSheetRange(tokens: LarkTokens, input: SheetUpdate): Promise<SheetUpdateResult>;
   createDocument(tokens: LarkTokens, input: { title: string; folderToken?: string }): Promise<CreatedDocument>;
   getDocumentBlocks(tokens: LarkTokens, input: { document: string; pageToken?: string; revisionId?: number }): Promise<DocumentBlocks>;
   appendDocument(tokens: LarkTokens, input: { document: string; text: string; expectedRevision?: number }): Promise<AppendedDocument>;

@@ -1,15 +1,16 @@
-import type { AppendedDocument, CreatedDocument, DocsLarkClient, DocumentBlocks, DocumentResult, LarkIdentity, LarkTokens, UpdatedDocumentBlock } from './types.ts';
+import type { SheetTarget, SheetUpdate, SheetUpdateResult, AppendedDocument, CreatedDocument, DocsLarkClient, DocumentBlocks, DocumentResult, LarkIdentity, LarkTokens, UpdatedDocumentBlock } from './types.ts';
 
 export const DEFAULT_DOCS_SCOPES = [
-  'docx:document:readonly', 'wiki:wiki:readonly', 'contact:user.base:readonly', 'offline_access',
+  'docx:document:readonly', 'sheets:spreadsheet:readonly', 'wiki:wiki:readonly', 'contact:user.base:readonly', 'offline_access',
 ] as const;
-export const WRITE_DOCS_SCOPES = ['docx:document:write_only', 'docx:document:create'] as const;
+export const WRITE_DOCS_SCOPES = ['docx:document:write_only', 'docx:document:create', 'sheets:spreadsheet:write_only'] as const;
 
 export type DocsUpstreamErrorKind = 'invalid_request' | 'unsupported_document' | 'unauthorized'
-  | 'forbidden' | 'not_found' | 'revision_conflict' | 'unsupported_block' | 'timeout' | 'response_too_large' | 'upstream';
+  | 'read_limit' | 'forbidden' | 'not_found' | 'revision_conflict' | 'unsupported_block' | 'timeout' | 'response_too_large' | 'upstream';
 const messages: Record<DocsUpstreamErrorKind, string> = {
   invalid_request: '请提供有效的所属平台文档链接、文档 ID 和操作参数。',
-  unsupported_document: '目前仅支持 docx 文档及指向 docx 的 Wiki；不支持旧版 doc、表格、多维表格或文件。',
+  read_limit: '已达到单次读取请求上限。',
+  unsupported_document: '支持读取新版文档、电子表格和指向它们的 Wiki，写入仅支持新版文档。',
   unauthorized: '用户授权已失效，请重新授权。',
   forbidden: '当前用户无权执行此文档操作，或未授予所需权限。',
   not_found: '文档或知识库节点不存在。',
@@ -74,6 +75,121 @@ function data(value: Json): Json {
 
 function credential(value: unknown): value is string {
   return typeof value === 'string' && /^[\x21-\x7e]{1,16384}$/.test(value);
+}
+
+class ReadBuffer {
+  readonly sheets: SheetTarget[] = [];
+  private parts: string[] = [];
+  private remaining: number;
+  truncated = false;
+  constructor(limit: number) { this.remaining = limit; }
+  append(text: string) {
+    let end = 0;
+    for (const char of text) {
+      if (!this.remaining) { this.truncated = true; break; }
+      this.remaining--;
+      end += char.length;
+    }
+    this.parts.push(text.slice(0, end));
+  }
+  content() { return this.parts.join('') + (this.truncated ? '\n\n[内容已截断]' : ''); }
+}
+
+type ReadData = (path: string) => Promise<Json>;
+
+function columnName(index: number) {
+  let name = '';
+  for (; index > 0; index = Math.floor((index - 1) / 26)) name = String.fromCharCode(65 + (index - 1) % 26) + name;
+  return name;
+}
+
+function cellText(value: unknown): string {
+  if (value == null) return '';
+  if (Array.isArray(value)) return value.map(cellText).join('');
+  if (object(value)) {
+    if (typeof value.text === 'string') return value.text + (typeof value.link === 'string' ? ` (${value.link})` : '');
+    return JSON.stringify(value);
+  }
+  return String(value);
+}
+
+async function readSheets(get: ReadData, output: ReadBuffer, token: string, selected?: string, blockId?: string) {
+  const { sheets } = await get(`/open-apis/sheets/v3/spreadsheets/${token}/sheets/query`);
+  if (!Array.isArray(sheets)) throw new DocsUpstreamError('upstream');
+  let found = false;
+  for (const sheet of sheets) {
+    if (!object(sheet) || typeof sheet.sheet_id !== 'string' || !tokenPattern.test(sheet.sheet_id)) throw new DocsUpstreamError('upstream');
+    if (selected && selected !== sheet.sheet_id) continue;
+    const grid = sheet.grid_properties;
+    if (typeof sheet.title !== 'string' || !object(grid) || !revision(grid.row_count) || !revision(grid.column_count)) throw new DocsUpstreamError('upstream');
+    output.append(`${found ? '\n\n' : ''}【${sheet.title}】(sheet=${sheet.sheet_id})`);
+    found = true;
+    if (output.truncated) return;
+    if (!grid.column_count) continue;
+    // Bound each range, including large, mostly empty grids. Preserve actual row numbers.
+    let target: SheetTarget | undefined;
+    const step = Math.max(1, Math.min(500, Math.floor(10000 / grid.column_count)));
+    for (let start = 1; start <= grid.row_count; start += step) {
+      const end = Math.min(start + step - 1, grid.row_count);
+      const range = `${sheet.sheet_id}!A${start}:${columnName(grid.column_count)}${end}`;
+      const response = await get(`/open-apis/sheets/v2/spreadsheets/${token}/values/${range}?valueRenderOption=FormattedValue&dateTimeRenderOption=FormattedString`);
+      const { valueRange } = response;
+      if (!object(valueRange) || !Array.isArray(valueRange.values) || valueRange.values.length > end - start + 1) throw new DocsUpstreamError('upstream');
+      const version = response.revision ?? valueRange.revision;
+      if (response.spreadsheetToken !== undefined && response.spreadsheetToken !== token) throw new DocsUpstreamError('upstream');
+      if (target && version !== target.revisionId) throw new DocsUpstreamError('revision_conflict');
+      if (start === 1 && revision(version)) {
+        target = { spreadsheetToken: token, sheetId: sheet.sheet_id, revisionId: version, ...(blockId ? { blockId } : {}) };
+        output.sheets.push(target);
+      }
+      for (const [i, row] of valueRange.values.entries()) {
+        if (row === null) continue;
+        if (!Array.isArray(row) || row.length > grid.column_count) throw new DocsUpstreamError('upstream');
+        const line = row.map(cell => cellText(cell).replaceAll('\t', '\\t').replace(/\r\n?|\n/g, '\\n')).join('\t').replace(/\t+$/, '');
+        if (line) output.append(`\n${start + i}\t${line}`);
+        if (output.truncated) return;
+      }
+    }
+  }
+  if (!found) throw new DocsUpstreamError('not_found');
+}
+
+function embeddedTarget(block: Json) {
+  if (block.block_type !== 30 || typeof block.block_id !== 'string' || !tokenPattern.test(block.block_id)
+    || !object(block.sheet) || typeof block.sheet.token !== 'string') return;
+  const match = /^([A-Za-z0-9_-]{1,256})_([A-Za-z0-9-]{1,256})$/.exec(block.sheet.token);
+  if (match) return { spreadsheetToken: match[1]!, sheetId: match[2]!, blockId: block.block_id };
+}
+
+async function readEmbeddedSheets(get: ReadData, output: ReadBuffer, prefix: string, revisionId: unknown) {
+  const query = new URLSearchParams({ page_size: '100' });
+  if (revision(revisionId)) query.set('document_revision_id', String(revisionId));
+  let count = 0;
+  let incomplete = false;
+  do {
+    const page = await get(`${prefix}/blocks?${query}`);
+    if (!Array.isArray(page.items) || page.items.length > 100 || typeof page.has_more !== 'boolean') throw new DocsUpstreamError('upstream');
+    for (const block of page.items) {
+      if (!object(block)) throw new DocsUpstreamError('upstream');
+      if (block.block_type !== 30) continue;
+      output.append(`\n\n[内嵌表格 ${++count}]\n`);
+      if (output.truncated) return;
+      try {
+        const ref = embeddedTarget(block);
+        if (!ref) throw new DocsUpstreamError('upstream');
+        await readSheets(get, output, ref.spreadsheetToken, ref.sheetId, ref.blockId);
+      } catch (error) {
+        if (!(error instanceof DocsUpstreamError) || ['unauthorized', 'read_limit'].includes(error.kind)) throw error;
+        output.append(`[表格读取失败，${error.kind}]`);
+        incomplete = true;
+      }
+      if (output.truncated) return;
+    }
+    if (!page.has_more) break;
+    if (typeof page.page_token !== 'string' || !page.page_token || page.page_token.length > 2048 || page.page_token === query.get('page_token')) throw new DocsUpstreamError('upstream');
+    query.set('page_token', page.page_token);
+  } while (true);
+  output.truncated = incomplete;
 }
 
 export class LarkDocsClient implements DocsLarkClient {
@@ -156,22 +272,88 @@ export class LarkDocsClient implements DocsLarkClient {
   async readDocument(tokens: LarkTokens, input: { url: string; maxChars?: number }): Promise<DocumentResult> {
     const maxChars = input.maxChars ?? 60_000;
     if (!Number.isInteger(maxChars) || maxChars < 1 || maxChars > 100_000) throw new DocsUpstreamError('invalid_request');
-    this.documentUrl(input.url); // Preserve the existing read surface: URLs only, never bare IDs.
-    const documentId = await this.resolveDocument(tokens, input.url);
-    const prefix = `/open-apis/docx/v1/documents/${encodeURIComponent(documentId)}`;
-    const metadata = data(await this.userGet(prefix, tokens));
-    if (!object(metadata.document) || typeof metadata.document.title !== 'string'
-      || (metadata.document.document_id !== undefined && metadata.document.document_id !== documentId)) throw new DocsUpstreamError('upstream');
-    const raw = data(await this.userGet(`${prefix}/raw_content`, tokens));
-    if (typeof raw.content !== 'string') throw new DocsUpstreamError('upstream');
-    const characters: string[] = [];
-    let truncated = false;
-    for (const character of raw.content) {
-      if (characters.length === maxChars) { truncated = true; break; }
-      characters.push(character);
+    const { type, token: documentId } = await this.resolveUrl(tokens, input.url);
+    const output = new ReadBuffer(maxChars);
+    let requests = 0;
+    const get = async (path: string) => {
+      if (++requests > 40) throw new DocsUpstreamError('read_limit');
+      return data(await this.userGet(path, tokens));
+    };
+    let title: string;
+    if (type === 'sheet') {
+      const ids = new URL(input.url).searchParams.getAll('sheet');
+      if (ids.length > 1 || (ids[0] !== undefined && !tokenPattern.test(ids[0]))) throw new DocsUpstreamError('invalid_request');
+      const { spreadsheet } = await get(`/open-apis/sheets/v3/spreadsheets/${documentId}`);
+      if (!object(spreadsheet) || typeof spreadsheet.title !== 'string'
+        || (spreadsheet.token !== undefined && spreadsheet.token !== documentId)) throw new DocsUpstreamError('upstream');
+      title = spreadsheet.title;
+      try {
+        await readSheets(get, output, documentId, ids[0]);
+      } catch (error) {
+        if (!(error instanceof DocsUpstreamError && error.kind === 'read_limit')) throw error;
+        output.truncated = true;
+      }
+    } else {
+      const prefix = `/open-apis/docx/v1/documents/${documentId}`;
+      const { document } = await get(prefix);
+      if (!object(document) || typeof document.title !== 'string'
+        || (document.document_id !== undefined && document.document_id !== documentId)) throw new DocsUpstreamError('upstream');
+      title = document.title;
+      const raw = await get(`${prefix}/raw_content`);
+      if (typeof raw.content !== 'string') throw new DocsUpstreamError('upstream');
+      output.append(raw.content);
+      if (!output.truncated) {
+        try {
+          await readEmbeddedSheets(get, output, prefix, document.revision_id);
+        } catch (error) {
+          if (!(error instanceof DocsUpstreamError) || error.kind === 'unauthorized') throw error;
+          output.append(`\n\n[未能完整检查内嵌表格，${error.kind}]`);
+          output.truncated = true;
+        }
+      }
     }
-    const content = truncated ? characters.join('') + '\n\n[内容已截断]' : raw.content;
-    return { documentId, type: 'docx', title: metadata.document.title, content, truncated };
+    return { documentId, type, title, content: output.content(), truncated: output.truncated, ...(output.sheets.length ? { sheets: output.sheets } : {}) };
+  }
+
+  async updateSheetRange(tokens: LarkTokens, input: SheetUpdate): Promise<SheetUpdateResult> {
+    const { spreadsheetToken, sheetId, blockId, expectedRevision, values } = input;
+    if (![spreadsheetToken, sheetId, ...(blockId === undefined ? [] : [blockId])].every(v => typeof v === 'string' && tokenPattern.test(v))
+      || !revision(expectedRevision) || typeof input.range !== 'string') throw new DocsUpstreamError('invalid_request');
+    const match = /^([A-Za-z]{1,3})([1-9][0-9]{0,6})(?::([A-Za-z]{1,3})([1-9][0-9]{0,6}))?$/.exec(input.range);
+    if (!match) throw new DocsUpstreamError('invalid_request');
+    const column = (name: string) => [...name.toUpperCase()].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0);
+    const width = column(match[3] ?? match[1]!) - column(match[1]!) + 1;
+    const height = Number(match[4] ?? match[2]) - Number(match[2]) + 1;
+    if (width < 1 || width > 100 || height < 1 || width * height > 1000 || !Array.isArray(values) || values.length !== height) throw new DocsUpstreamError('invalid_request');
+    for (const row of values) {
+      if (!Array.isArray(row) || row.length !== width) throw new DocsUpstreamError('invalid_request');
+      for (const cell of row) {
+        if (typeof cell === 'string') this.plainText(cell, 2000);
+        else if (typeof cell !== 'boolean' && !Number.isFinite(cell)) throw new DocsUpstreamError('invalid_request');
+      }
+    }
+    const target = await this.resolveUrl(tokens, input.url);
+    const ids = new URL(input.url).searchParams.getAll('sheet');
+    if (ids.length > 1 || (ids.length && ids[0] !== sheetId)) throw new DocsUpstreamError('invalid_request');
+    const a1 = input.range.toUpperCase();
+    const range = sheetId + '!' + (match[3] ? a1 : a1 + ':' + a1);
+    return this.mutate('sheet:' + spreadsheetToken, async () => {
+      if (target.type === 'docx') {
+        if (!blockId) throw new DocsUpstreamError('invalid_request');
+        const { block } = data(await this.userGet(`/open-apis/docx/v1/documents/${target.token}/blocks/${blockId}`, tokens));
+        const ref = object(block) && embeddedTarget(block);
+        if (!ref || ref.blockId !== blockId || ref.spreadsheetToken !== spreadsheetToken || ref.sheetId !== sheetId) throw new DocsUpstreamError('revision_conflict');
+      } else if (blockId !== undefined || target.token !== spreadsheetToken) throw new DocsUpstreamError('invalid_request');
+      const path = `/open-apis/sheets/v2/spreadsheets/${spreadsheetToken}/values`;
+      const current = data(await this.userGet(`${path}/${range}`, tokens));
+      if (!object(current.valueRange) || (current.spreadsheetToken !== undefined && current.spreadsheetToken !== spreadsheetToken)
+        || !revision(current.revision ?? current.valueRange.revision)) throw new DocsUpstreamError('upstream');
+      if ((current.revision ?? current.valueRange.revision) !== expectedRevision) throw new DocsUpstreamError('revision_conflict');
+      const result = data(await this.userWrite(path, tokens, 'PUT', { valueRange: { range, values } }));
+      if (result.updatedCells !== width * height || (result.updatedRange !== range && !(width * height === 1 && result.updatedRange === range.split(':')[0]))
+        || (result.spreadsheetToken !== undefined && result.spreadsheetToken !== spreadsheetToken)) throw new DocsUpstreamError('upstream', undefined, true);
+      return { sheetId, range: a1, updatedCells: result.updatedCells, ...(revision(result.revision) ? { revisionId: result.revision } : {}) };
+    });
   }
 
   async createDocument(tokens: LarkTokens, input: { title: string; folderToken?: string }): Promise<CreatedDocument> {
@@ -281,16 +463,22 @@ export class LarkDocsClient implements DocsLarkClient {
   private async resolveDocument(tokens: LarkTokens, input: string): Promise<string> {
     if (typeof input !== 'string') throw new DocsUpstreamError('invalid_request');
     if (tokenPattern.test(input)) return input;
-    const document = this.documentUrl(input);
-    if (document.type === 'docx') return document.token;
-    const payload = data(await this.userGet(`/open-apis/wiki/v2/spaces/get_node?token=${encodeURIComponent(document.token)}`, tokens));
-    if (!object(payload.node)) throw new DocsUpstreamError('upstream');
-    if (payload.node.obj_type !== 'docx') throw new DocsUpstreamError('unsupported_document');
-    if (typeof payload.node.obj_token !== 'string' || !tokenPattern.test(payload.node.obj_token)) throw new DocsUpstreamError('upstream');
-    return payload.node.obj_token;
+    const document = await this.resolveUrl(tokens, input);
+    if (document.type !== 'docx') throw new DocsUpstreamError('unsupported_document');
+    return document.token;
   }
 
-  private documentUrl(input: string): { type: 'docx' | 'wiki'; token: string } {
+  private async resolveUrl(tokens: LarkTokens, input: string): Promise<{ type: 'docx' | 'sheet'; token: string }> {
+    const document = this.documentUrl(input);
+    if (document.type !== 'wiki') return { type: document.type, token: document.token };
+    const payload = data(await this.userGet(`/open-apis/wiki/v2/spaces/get_node?token=${encodeURIComponent(document.token)}`, tokens));
+    if (!object(payload.node)) throw new DocsUpstreamError('upstream');
+    if (payload.node.obj_type !== 'docx' && payload.node.obj_type !== 'sheet') throw new DocsUpstreamError('unsupported_document');
+    if (typeof payload.node.obj_token !== 'string' || !tokenPattern.test(payload.node.obj_token)) throw new DocsUpstreamError('upstream');
+    return { type: payload.node.obj_type, token: payload.node.obj_token };
+  }
+
+  private documentUrl(input: string): { type: 'docx' | 'wiki' | 'sheet'; token: string } {
     if (typeof input !== 'string' || input.length > 4096 || /[\x00-\x20\\]/.test(input)) throw new DocsUpstreamError('invalid_request');
     let url: URL;
     try { url = new URL(input); } catch { throw new DocsUpstreamError('invalid_request'); }
@@ -302,12 +490,12 @@ export class LarkDocsClient implements DocsLarkClient {
       || !url.hostname.endsWith(`.${suffix}`) || url.hostname.length > 253
       || labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
       || /[@:]/.test(authority[1]!) || ['open', 'accounts', 'www'].includes(labels[0]!)) throw new DocsUpstreamError('invalid_request');
-    const path = authority[2]!.match(/^\/(docx|wiki)\/([A-Za-z0-9_-]{1,256})\/?$/);
+    const path = authority[2]!.match(/^\/(docx|wiki|sheets?)\/([A-Za-z0-9_-]{1,256})\/?$/);
     if (!path) {
       if (/^\/(?:doc|docs|sheet|sheets|base|bitable|file|slides|mindnote)\//.test(authority[2]!)) throw new DocsUpstreamError('unsupported_document');
       throw new DocsUpstreamError('invalid_request');
     }
-    return { type: path[1] as 'docx' | 'wiki', token: path[2]! };
+    return { type: path[1] === 'wiki' || path[1] === 'docx' ? path[1] : 'sheet', token: path[2]! };
   }
 
   private userGet(path: string, tokens: LarkTokens): Promise<Json> {
@@ -315,7 +503,7 @@ export class LarkDocsClient implements DocsLarkClient {
     return this.request(path, { method: 'GET', headers: { authorization: `Bearer ${tokens.accessToken}` } });
   }
 
-  private userWrite(path: string, tokens: LarkTokens, method: 'POST' | 'PATCH', body: Json): Promise<Json> {
+  private userWrite(path: string, tokens: LarkTokens, method: 'POST' | 'PATCH' | 'PUT', body: Json): Promise<Json> {
     if (!credential(tokens.accessToken)) return Promise.reject(new DocsUpstreamError('unauthorized'));
     // A mutation is sent once only. A timeout/transport failure may have committed upstream.
     return this.request(path, { method, headers: { authorization: `Bearer ${tokens.accessToken}`, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(response => {

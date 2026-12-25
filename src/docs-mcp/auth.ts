@@ -28,13 +28,18 @@ const equalHash = (value: string, digest: string) => {
 };
 
 type Authorization = {
+  sheetConsent?: boolean;
   clientId: string; redirectUri: string; state?: string; scopes: string[]; codeChallenge: string;
   resource: string; cookieHash: string; csrfHash: string; cookieName: string;
 };
 type LarkFlow = Authorization & { verifier: string };
-type Grant = { id: string; clientId: string; resource: string; identity: LarkIdentity; tokens: LarkTokens; scopes: string[]; expiresAt: number };
+type Grant = { sheetConsent?: boolean; id: string; clientId: string; resource: string; identity: LarkIdentity; tokens: LarkTokens; scopes: string[]; expiresAt: number };
 type Code = { grantId: string; clientId: string; redirectUri: string; resource: string; codeChallenge: string; scopes: string[] };
 type Token = { grantId: string; clientId: string; resource: string; scopes: string[]; expiresAt: number };
+
+function canWriteSheets(tokens: LarkTokens) {
+  return tokens.scopes === undefined || tokens.scopes.includes('sheets:spreadsheet:write_only') || tokens.scopes.includes('sheets:spreadsheet');
+}
 
 function publicAddress(address: string) {
   if (isIP(address) === 4) {
@@ -182,7 +187,7 @@ export class DocsOAuthProvider implements OAuthServerProvider {
     if (!/^[A-Za-z0-9_-]{43}$/.test(params.codeChallenge)) throw new InvalidRequestError('S256 PKCE is required');
     const id = opaque(); const cookie = opaque(); const csrf = opaque();
     const cookieName = `__Host-docs-${hash(id).slice(0, 20)}`;
-    const request: Authorization = { clientId: registered.client_id, redirectUri: params.redirectUri, state: params.state,
+    const request: Authorization = { sheetConsent: params.scopes?.includes(WRITE_SCOPE) === true, clientId: registered.client_id, redirectUri: params.redirectUri, state: params.state,
       scopes: this.scopes(params.scopes), codeChallenge: params.codeChallenge, resource: this.resource(params.resource),
       cookieHash: hash(cookie), csrfHash: hash(csrf), cookieName };
     this.store.set('consent', id, request, Date.now() + 10 * MINUTE);
@@ -198,7 +203,7 @@ export class DocsOAuthProvider implements OAuthServerProvider {
     const permission = writable
       ? 'docs:read（读取）和 docs:write（新建文档、追加和修改内容）。写入会实际改变文档内容；仅能修改你本人有编辑权限的文档。'
       : 'docs:read（只读）。不会授予新建、编辑或删除文档的权限。';
-    res.type('html').send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>${title}</title><h1>${heading}</h1><p>客户端：<strong>${escaped(registered.client_name || registered.client_id)}</strong></p><p>客户端 ID：${escaped(registered.client_id)}</p><p>完成后返回：${escaped(params.redirectUri)}</p><p>权限：${permission}使用你本人的飞书身份和文档访问权限，不会使用其他成员的身份。</p><form method="post" action="/consent"><input type="hidden" name="request_id" value="${id}"><input type="hidden" name="csrf_token" value="${csrf}"><button name="decision" value="approve">同意并登录飞书</button> <button name="decision" value="deny">拒绝</button></form></html>`);
+    res.type('html').send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>${title}</title><h1>${heading}</h1><p>客户端：<strong>${escaped(registered.client_name || registered.client_id)}</strong></p><p>客户端 ID：${escaped(registered.client_id)}</p><p>完成后返回：${escaped(params.redirectUri)}</p><p>权限：${permission}读取范围包括新版文档、内嵌和独立电子表格及对应知识库节点。${writable ? '允许覆盖你有权编辑的电子表格单元格，包括文档内嵌表格。' : '电子表格仅可读取。'}使用你本人的飞书身份和文档访问权限，不会使用其他成员的身份。</p><form method="post" action="/consent"><input type="hidden" name="request_id" value="${id}"><input type="hidden" name="csrf_token" value="${csrf}"><button name="decision" value="approve">同意并登录飞书</button> <button name="decision" value="deny">拒绝</button></form></html>`);
   }
 
   private cookie(req: Request, name: string) {
@@ -312,7 +317,7 @@ export class DocsOAuthProvider implements OAuthServerProvider {
       const ownCode = opaque(); const grantId = opaque(); const expiresAt = Date.now() + MONTH;
       this.store.transaction(() => {
         this.allowedIdentity(identity, true);
-        const grant: Grant = { id: grantId, clientId: pending.clientId, resource: pending.resource, scopes: pending.scopes, identity, tokens, expiresAt };
+        const grant: Grant = { sheetConsent: pending.sheetConsent === true && canWriteSheets(tokens), id: grantId, clientId: pending.clientId, resource: pending.resource, scopes: pending.scopes, identity, tokens, expiresAt };
         this.store.set('grants', grantId, grant, expiresAt);
         const authorizationCode: Code = { grantId, clientId: pending.clientId, redirectUri: pending.redirectUri, resource: pending.resource, codeChallenge: pending.codeChallenge, scopes: pending.scopes };
         this.store.set('codes', ownCode, authorizationCode, Date.now() + 2 * MINUTE);
@@ -400,7 +405,8 @@ export class DocsOAuthProvider implements OAuthServerProvider {
       const grant = this.grant(record.grantId, record.clientId, record.resource);
       if (record.scopes.some(scope => !grant.scopes.includes(scope))) throw new InvalidTokenError('Access token scope is invalid');
       return { token, clientId: record.clientId, scopes: [...record.scopes], expiresAt: Math.floor(record.expiresAt / 1000), resource: new URL(record.resource),
-        extra: { grantId: grant.id, user: grant.identity.openId, tenant: grant.identity.tenantKey } };
+        extra: { grantId: grant.id, user: grant.identity.openId, tenant: grant.identity.tenantKey,
+          ...(record.scopes.includes(WRITE_SCOPE) && grant.sheetConsent && canWriteSheets(grant.tokens) ? { sheetWrite: true } : {}) } };
     } catch { throw new InvalidTokenError('Access token is invalid or revoked'); }
   }
 
@@ -453,11 +459,13 @@ export class DocsOAuthProvider implements OAuthServerProvider {
     }
   }
 
-  async withLarkToken<T>(auth: AuthInfo, operation: (tokens: LarkTokens) => Promise<T>, options: { requiredScope?: 'docs:read' | 'docs:write'; retryUnauthorized?: boolean } = {}): Promise<T> {
+  async withLarkToken<T>(auth: AuthInfo, operation: (tokens: LarkTokens) => Promise<T>, options: { requiredScope?: 'docs:read' | 'docs:write'; retryUnauthorized?: boolean; sheetWrite?: boolean } = {}): Promise<T> {
     const actual = await this.verifyAccessToken(auth.token);
     const id = String(actual.extra!.grantId);
-    const requiredScope = options.requiredScope ?? READ_SCOPE;
+    if (options.sheetWrite && actual.extra?.sheetWrite !== true) throw new InvalidScopeError('Sheet editing requires renewed write consent');
+    const requiredScope = options.sheetWrite ? WRITE_SCOPE : options.requiredScope ?? READ_SCOPE;
     const tokens = await this.locked(id, () => this.userTokens(auth, requiredScope));
+    if (options.sheetWrite && !canWriteSheets(tokens)) throw new InvalidScopeError('Sheet write permission missing');
     try { return await operation(tokens); }
     catch (error) {
       // A write may have reached Lark even when its response is lost. Never replay it,

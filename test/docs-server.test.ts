@@ -64,6 +64,10 @@ class StubLark implements DocsLarkClient {
     this.operation(tokens, 'append', input);
     return { documentId: 'Document123', revisionId: 3, blockIds: ['Block456'] };
   }
+  async updateSheetRange(tokens: LarkTokens, input: { sheetId: string; range: string }) {
+    this.operation(tokens, 'sheet', input);
+    return { sheetId: input.sheetId, range: input.range, updatedCells: 1 };
+  }
   async updateDocumentBlock(tokens: LarkTokens, input: { document: string; blockId: string; text: string; expectedRevision: number }) {
     this.operation(tokens, 'update', input);
     return { documentId: 'Document123', revisionId: 3, blockId: input.blockId };
@@ -216,7 +220,7 @@ test('真实SDK完成initialize/tools-list，唯一工具为带只读注解的re
 
 test('旧只读授权不能列出或直接调用写工具，现有读取继续有效', async t => {
   const f = await fixture(t); const { tokens } = await f.authorize(); const client = await f.connect(tokens);
-  for (const name of ['create_document', 'get_document_blocks', 'append_document', 'update_document_block']) {
+  for (const name of ['create_document', 'get_document_blocks', 'append_document', 'update_document_block', 'update_sheet_range']) {
     const result = await client.callTool({ name, arguments: {
       title: 'not allowed', document: 'Document123', blockId: 'Block123', text: 'not allowed', expectedRevision: 2,
     } });
@@ -234,8 +238,8 @@ test('显式写授权暴露有限写工具且SDK调用全部绑定各自用户',
   ]);
   const [clientA, clientB] = await Promise.all([f.connect(a.tokens), f.connect(b.tokens)]);
   const listed = await clientA.listTools();
-  assert.deepEqual(listed.tools.map(tool => tool.name), ['read_document', 'get_document_blocks', 'create_document', 'append_document', 'update_document_block']);
-  for (const name of ['create_document', 'append_document', 'update_document_block']) {
+  assert.deepEqual(listed.tools.map(tool => tool.name), ['read_document', 'get_document_blocks', 'create_document', 'append_document', 'update_document_block', 'update_sheet_range']);
+  for (const name of ['create_document', 'append_document', 'update_document_block', 'update_sheet_range']) {
     const tool = listed.tools.find(tool => tool.name === name)!;
     assert.equal(tool.annotations?.readOnlyHint, false);
     assert.equal(tool.annotations?.idempotentHint, false);
@@ -429,4 +433,20 @@ test('上游OAuth跨站GET回调允许opaque Origin，仍校验cookie/state且�
   assert.equal(forged.status, 400); assert.equal(forged.headers.get('location'), null);
   const data = await f.rpc(tokens.access_token, '/lark/mcp', { headers: { Host: 'mcp.yoroll.io', Origin: 'null', Authorization: `Bearer ${tokens.access_token}`, 'Content-Type': 'application/json' } });
   assert.equal(data.status, 403);
+});
+
+test('Sheet 写工具只对新写授权开放，并绑定调用者，超时不会重发', async t => {
+  const f = await fixture(t);
+  const args = { url: 'https://team.larksuite.com/sheets/Book', spreadsheetToken: 'Book', sheetId: 'A', range: 'B2', values: [['完成']], expectedRevision: 7 };
+  const request = { name: 'update_sheet_range', arguments: args };
+  const reader = await f.connect((await f.authorize('bob', 'Reader')).tokens);
+  assert.equal((await reader.callTool(request)).isError, true);
+  assert.equal(f.lark.operations.length, 0);
+  const writer = await f.connect((await f.authorize('alice', 'Writer', undefined, 'docs:read docs:write')).tokens);
+  assert.equal((await writer.callTool(request)).isError, undefined);
+  assert.deepEqual(f.lark.operations, [{ token: 'lark-access:alice', operation: 'sheet', input: args }]);
+  f.lark.writeError = 'timeout';
+  assert.deepEqual((await writer.callTool(request)).content, [{ type: 'text', text: JSON.stringify({ error: 'timeout', writeMayHaveApplied: true }) }]);
+  assert.equal(f.lark.operations.length, 2);
+  assert.equal(f.lark.refreshCalls, 0);
 });

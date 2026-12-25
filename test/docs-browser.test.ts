@@ -42,6 +42,7 @@ class LocalBrowserLark implements DocsLarkClient {
   async createDocument(): Promise<never> { throw new Error('Browser fixture must not create documents'); }
   async getDocumentBlocks(): Promise<never> { throw new Error('Browser fixture must not read blocks'); }
   async appendDocument(): Promise<never> { throw new Error('Browser fixture must not append documents'); }
+  async updateSheetRange(): Promise<never> { throw new Error('不应修改表格'); }
   async updateDocumentBlock(): Promise<never> { throw new Error('Browser fixture must not update blocks'); }
   async readDocument(): Promise<DocumentResult> { throw new Error('Browser fixture must not read documents'); }
 }
